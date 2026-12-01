@@ -6,6 +6,7 @@ import { excludeUsedMusic } from '../shared/library-usage.mjs';
 import { musicUsage } from './MusicUsage.mjs';
 import { requestScriptAnalysis } from './AnalysisRequest.mjs';
 import { requireMusicCatalog } from '../shared/music-catalog-state.mjs';
+import { musicTrackIndex } from '../shared/music-track-index.mjs';
 
 let providers = [], database;
 export function batchAnalyzers(items = providers) {
@@ -21,7 +22,7 @@ export function batchAnalysisProgress(state, items = providers) {
   const activeIds = state.activeIds.filter(id => progress.ids.includes(id));
   const current = state.tasks.find(task => task.id === activeIds[0]);
   return {
-    id: `${progress.startedAt}:${progress.analyzerKey}`, model: analysisName(analyzer), status: progress.status, startedAt: progress.startedAt,
+    id: `${progress.startedAt}:${progress.analyzerKey}`, model: analysisName(analyzer), webProvider: analyzer.provider.webId || '', status: progress.status, startedAt: progress.startedAt,
     finishedAt: progress.finishedAt, completed: progress.completed ?? tasks.filter(task => task.status === 'complete').length,
     failed: progress.failed ?? tasks.filter(task => task.status === 'error').length,
     total: progress.ids.length, active: activeIds.length, firstEpisode: current?.episodeNumber || 0,
@@ -66,11 +67,14 @@ export const batchQueue = createBatchAnalysisQueue({
     onStage('library');
     const catalog = requireMusicCatalog(await globalThis.blackObsidian?.getMusicLibrary?.());
     throwIfAborted(signal);
-    const tracks = excludeUsedMusic(catalog.tracks, musicUsage.snapshot().history);
-    const value = await requestScriptAnalysis('batch-library-match', { analysisMode:tasks[0].settings.analysisMode || 'standard', operation:tasks[0].operation || 'analyze', ...(tasks[0].operation==='supplement'?{previousEpisodes:tasks.map(t=>({id:t.id,...t.result}))}:{}), segmented: !!tasks[0].settings.segmented, segmentCount: tasks[0].settings.segmentCount || 3, manualWeb: !!tasks[0].settings.manualWeb, episodes: tasks.map(({ id, episodeNumber, title, script }) => ({ id, episodeNumber, title, script })), recentEpisodes, provider: model.provider, model: model.model, tracks: tracks.map(({ id, title,relativePath,libraryId }) => ({ id, title,relativePath,libraryId })) }, signal, onStage);
+    const available = excludeUsedMusic(catalog.tracks, musicUsage.snapshot().history);
+    const tracks = model.provider.webId ? catalog.tracks : available;
+    const availableIds = new Set(available.map(track => track.id));
+    const value = await requestScriptAnalysis('batch-library-match', { analysisMode:tasks[0].settings.analysisMode || 'standard', operation:tasks[0].operation || 'analyze', ...(tasks[0].operation==='supplement'?{previousEpisodes:tasks.map(t=>({id:t.id,...t.result}))}:{}), segmented: !!tasks[0].settings.segmented, segmentCount: tasks[0].settings.segmentCount || 3, manualWeb: !!tasks[0].settings.manualWeb, episodes: tasks.map(({ id, episodeNumber, title, script }) => ({ id, episodeNumber, title, script })), recentEpisodes, provider: model.provider, model: model.model, tracks: tracks.map(({ id, title,relativePath,libraryId }) => ({ id, title,relativePath,libraryId, ...(availableIds.has(id) ? {} : { excluded: true }) })) }, signal, onStage);
     throwIfAborted(signal);
-    const titleMatches = matches => (matches || []).map(match => ({ ...match, title: catalog.tracks.find(track => track.id === match.id)?.title || match.id }));
-    return value.episodes.map(episode => ({ id: episode.id, usage:value.usage, ...(episode.error?{error:episode.error,rawAnalysis:episode.rawAnalysis}:{value: { ...episode.value, matches: titleMatches(episode.value.matches), ...(episode.value.segments ? {segments:episode.value.segments.map(segment=>({...segment,matches:titleMatches(segment.matches)}))} : {}) }}), revision: catalog.revision, analyzer: analysisName(model) }));
+    const trackById = musicTrackIndex(catalog.tracks);
+    const titleMatches = matches => (matches || []).map(match => ({ ...match, title: trackById.get(match.id)?.title || match.id }));
+    return value.episodes.map(episode => ({ id: episode.id, usage:value.usage, haltReason:value.haltReason, ...(episode.error?{error:episode.error,rawAnalysis:episode.rawAnalysis}:{value: { ...episode.value, matches: titleMatches(episode.value.matches), ...(episode.value.segments ? {segments:episode.value.segments.map(segment=>({...segment,matches:titleMatches(segment.matches)}))} : {}) }}), revision: catalog.revision, analyzer: analysisName(model) }));
   },
 });
 export function useBatchAnalysis() {

@@ -10,6 +10,7 @@ globalThis.i = {
   createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
   useState: initial => [injectedCatalog && initial?.tracks ? injectedCatalog : typeof initial === 'function' ? initial() : initial, () => {}],
   useEffect: () => {}, useMemo: calculate => calculate(),
+  useDeferredValue: value => value,
   useSyncExternalStore: (_subscribe, snapshot) => snapshot(),
 };
 const compile = async file => { const bundle = await build({ entryPoints: [file], bundle: true, write: false, format: 'esm', jsxFactory: 'i.createElement', jsxFragment: 'i.Fragment' }); return import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64')); };

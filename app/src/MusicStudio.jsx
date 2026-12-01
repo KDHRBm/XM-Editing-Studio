@@ -6,6 +6,8 @@ import { scriptMusicHistory } from '../shared/script-music-history.mjs';
 import { recoverScriptMusic } from './ScriptQueueBridge.mjs';
 import { MUSIC_LIMITS, SECTION_TYPES, STYLE_PRESETS, addStyleTag, autoTitle, normalizeMusicOptions, serializeStructure, mergeTracks, isFailed, isComplete, safeMediaUrl } from '../shared/music-options.mjs';
 import { musicFileStem, safeMusicStem } from '../shared/music-filename.mjs';
+import { pendingMusicFocus, clearMusicFocus } from './MusicFocus.mjs';
+import { musicFocusRow } from '../shared/music-focus.mjs';
 
 const DRAFT_KEY = 'black-obsidian.music-draft.v2';
 const JOBS_KEY = 'black-obsidian.music-jobs.v2';
@@ -53,11 +55,12 @@ export function importScriptScore(job) {
   localStorage.setItem(DRAFT_KEY, JSON.stringify(draft));
   window.dispatchEvent(new CustomEvent('bos-music-draft-import'));
 }
-export function syncScriptMusic(job) {
+export function syncScriptMusic(job, preservePosition = false) {
   const item = scriptMusicHistory(job);
   updateJobs(list => {
     const old = list.find(j => j.id === item.id);
-    return [old ? { ...old, ...item, tracks: mergeTracks(old.tracks, item.tracks) } : item, ...list.filter(j => j.id !== item.id)];
+    const updated = old ? { ...old, ...item, tracks: mergeTracks(old.tracks, item.tracks) } : item;
+    return old && preservePosition ? list.map(entry => entry.id === item.id ? updated : entry) : [updated, ...list.filter(j => j.id !== item.id)];
   }, true);
 }
 export function cancelLocalMusicHistory(jobs) {
@@ -78,7 +81,9 @@ const templates = {
 };
 
 export function MusicStudio({ providers, onGoProviders }) {
-  const [creationsCollapsed, toggleCreations] = usePanelCollapsed('music-creations');
+  const [creationsCollapsed, toggleCreations, setCreationsCollapsed] = usePanelCollapsed('music-creations');
+  const [focusTarget, setFocusTarget] = i.useState(pendingMusicFocus);
+  const handledFocus = i.useRef('');
   const [recoveryIds, setRecoveryIds] = i.useState({});
   const [draft, setDraft] = i.useState(loadDraft);
   const [jobs, setJobs] = i.useState(() => memoryJobs);
@@ -94,6 +99,27 @@ export function MusicStudio({ providers, onGoProviders }) {
   const [downloadState, setDownloadState] = i.useState({});
   const [templateChoice, setTemplateChoice] = i.useState('');
   const [templateConfirm, setTemplateConfirm] = i.useState(false);
+  const targetIndex = musicFocusRow(rows, focusTarget);
+  const focusedRow = targetIndex >= 0 ? rows[targetIndex] : null;
+  const focusAnchor = focusedRow ? `music-focus-${encodeURIComponent(focusedRow.job.id)}-${focusedRow.index}` : '';
+  i.useEffect(() => {
+    const focus = event => { setJobs([...memoryJobs]); setFocusTarget(event.detail); };
+    window.addEventListener('xm-music-focus', focus);
+    return () => window.removeEventListener('xm-music-focus', focus);
+  }, []);
+  i.useEffect(() => {
+    if (!focusTarget || handledFocus.current === focusTarget.token) return;
+    if (targetIndex < 0) { setNotice('这首音乐的历史记录已移除。'); clearMusicFocus(focusTarget.token); return; }
+    setCreationsCollapsed(false);
+    creationPages.setPage(Math.floor(targetIndex / creationPages.pageSize) + 1);
+  }, [focusTarget?.token, targetIndex]);
+  i.useEffect(() => {
+    if (!focusTarget || handledFocus.current === focusTarget.token || creationsCollapsed) return;
+    const node = document.getElementById(focusAnchor);
+    if (!node) return;
+    node.scrollIntoView({ behavior: 'smooth', block: 'center' }); node.focus({ preventScroll: true });
+    handledFocus.current = focusTarget.token; clearMusicFocus(focusTarget.token);
+  }, [focusTarget?.token, focusAnchor, creationsCollapsed, creationPages.page]);
   const providersRef = i.useRef(providers);
   providersRef.current = providers;
   const models = i.useMemo(() => providers.flatMap(p => (p.models || []).map(model => ({ key: `${p.id}::${model}`, providerId: p.id, model, provider: p.name, suno: p.protocol === 'suno' || /^suno[_-]/i.test(model) }))).sort((a, b) => Number(b.suno) - Number(a.suno)), [providers]);
@@ -314,7 +340,7 @@ export function MusicStudio({ providers, onGoProviders }) {
       {!jobs.length ? <div className="bos-empty"><div>♫</div><strong>第一段旋律，从这里开始</strong><p>完成风格与结构设定，生成的作品将在这里等你。</p></div> : <div className="bos-job-list">{visibleJobs.map(({ job, tracks }) => <article className="bos-job" key={job.id}>
         <div className="bos-job-top"><div><h3>{job.title || '音乐作品'}</h3><p>{job.model} · {new Date(job.createdAt).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</p></div><span className={`bos-job-status ${job.status}`}>{({ pending: '正在生成', complete: '可以试听', failed: '生成失败', paused: '查询已暂停', uncertain: '待核对提交', submitting: '提交中' })[job.status] || '待查询'}</span></div>
         {job.error && <p className="bos-job-error">{job.error}</p>}
-        <div className="bos-tracks">{tracks.map(({ track, index }) => { const downloadKey = `${job.id}:${track.id || track.taskId || index}`; const downloadStatus = downloadState[downloadKey]; return <div className="bos-track" key={`${track.taskId}:${track.id}:${index}`}><div className="bos-track-art">{safeMediaUrl(track.coverUrl) ? <img src={safeMediaUrl(track.coverUrl)} alt="作品封面" loading="lazy" /> : <span>♫</span>}</div><div className="bos-track-content"><strong>{track.title || job.title}{job.tracks.length > 1 && ` · ${index + 1}`}</strong>{safeMediaUrl(track.audioUrl) ? <audio controls preload="none" src={safeMediaUrl(track.audioUrl)} aria-label={`${track.title || job.title}试听`} /> : <small>{isFailed(track.status) ? '生成未完成，请查看服务商任务详情。' : '等待音频，自动查询任务进度…'}</small>}<details><summary>任务信息</summary><code>{track.taskId || track.id}</code><small>状态：{track.status || 'pending'}</small></details></div>{safeMediaUrl(track.audioUrl) && <div className="bos-track-actions"><MusicDragButton libraryId={job.source === "library" ? track.id : ""} url={track.audioUrl} filePath={track.localPath || ((job.primaryAudioUrl ? track.audioUrl === job.primaryAudioUrl : index === 0) ? job.exportPath : "")} /><button type="button" className="bos-download-button" disabled={downloadStatus === 'downloading'} onClick={() => downloadTrack(job, track, index)}>{downloadStatus === 'downloading' ? '保存中…' : downloadStatus === 'done' ? '已保存 ✓' : '下载歌曲 ↓'}</button><a href={safeMediaUrl(track.audioUrl)} target="_blank" rel="noreferrer" className="bos-audio-link">打开音频 ↗</a></div>}</div>; })}</div>
+        <div className="bos-tracks">{tracks.map(({ track, index }) => { const downloadKey = `${job.id}:${track.id || track.taskId || index}`; const downloadStatus = downloadState[downloadKey]; return <div className={"bos-track" + (focusedRow?.job.id === job.id && focusedRow.index === index ? " is-target" : "")} id={`music-focus-${encodeURIComponent(job.id)}-${index}`} tabIndex={-1} key={`${track.taskId}:${track.id}:${index}`}><div className="bos-track-art">{safeMediaUrl(track.coverUrl) ? <img src={safeMediaUrl(track.coverUrl)} alt="作品封面" loading="lazy" /> : <span>♫</span>}</div><div className="bos-track-content"><strong>{track.title || job.title}{job.tracks.length > 1 && ` · ${index + 1}`}</strong>{safeMediaUrl(track.audioUrl) ? <audio controls preload="none" src={safeMediaUrl(track.audioUrl)} aria-label={`${track.title || job.title}试听`} /> : <small>{isFailed(track.status) ? '生成未完成，请查看服务商任务详情。' : '等待音频，自动查询任务进度…'}</small>}<details><summary>任务信息</summary><code>{track.taskId || track.id}</code><small>状态：{track.status || 'pending'}</small></details></div>{safeMediaUrl(track.audioUrl) && <div className="bos-track-actions"><MusicDragButton libraryId={job.source === "library" ? track.id : ""} url={track.audioUrl} filePath={track.localPath || ((job.primaryAudioUrl ? track.audioUrl === job.primaryAudioUrl : index === 0) ? job.exportPath : "")} /><button type="button" className="bos-download-button" disabled={downloadStatus === 'downloading'} onClick={() => downloadTrack(job, track, index)}>{downloadStatus === 'downloading' ? '保存中…' : downloadStatus === 'done' ? '已保存 ✓' : '下载歌曲 ↓'}</button><a href={safeMediaUrl(track.audioUrl)} target="_blank" rel="noreferrer" className="bos-audio-link">打开音频 ↗</a></div>}</div>; })}</div>
         {job.queueManaged && job.status === 'uncertain' && <label className="bos-field"><span>从服务商记录找回任务 ID</span><input value={recoveryIds[job.id] || ''} onChange={event => setRecoveryIds(current => ({ ...current, [job.id]: event.target.value }))} placeholder="多个 ID 用逗号分隔" /><button type="button" onClick={() => { try { recoverScriptMusic(job.scriptJobId, recoveryIds[job.id]); } catch (err) { setError(err.message); } }}>恢复查询（不重新生成）</button></label>}
         {job.queueManaged && job.status === 'paused' && <button type="button" className="bos-text-button" onClick={() => { try { recoverScriptMusic(job.scriptJobId); } catch (err) { setError(err.message); } }}>继续查询原任务 ↻</button>}
         {job.exportPath && <p className="bos-local-note">已保存：{job.exportPath}</p>}{job.exportError && <p className="bos-job-error">自动保存失败：{job.exportError}，可点击下载歌曲。</p>}

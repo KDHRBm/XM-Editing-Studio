@@ -10,6 +10,7 @@ import { musicUsage } from './MusicUsage.mjs';
 import { analysisName, analysisReady } from '../shared/script-analyzers.mjs';
 import { requestScriptAnalysis } from './AnalysisRequest.mjs';
 import { requireMusicCatalog, watchMusicCatalog } from '../shared/music-catalog-state.mjs';
+import { musicTrackIndex } from '../shared/music-track-index.mjs';
 const RESULT_KEY = 'black-obsidian.library-match.v1';
 const emptyCatalog = { directories: [], tracks: [], revision: '', warning: '' };
 let matchState = { busy: false, record: null, error: '' };
@@ -28,7 +29,7 @@ export function clearCurrentLibraryMatch(projectId, draft) {
   publish({ ...(cancel ? { busy: false } : {}), ...(sameRecord ? { record: null } : {}), error: '' });
 }
 
-export function MusicLibrary({ input, projectId, savedRecommendation, onAnalysis, onChange, lines, gemini, generationAnalyzer = gemini, settings, onUse, isSelected = () => false, onGenerate, segmentJob, onViewJob }) {
+export function MusicLibrary({ catalogOnly = false, folderControl, input, projectId, savedRecommendation, onAnalysis, onChange, lines, gemini, generationAnalyzer = gemini, settings, onUse, isSelected = () => false, onGenerate, segmentJob, onViewJob }) {
   const analyzerName = analysisName(gemini);
   const [catalog, setCatalog] = i.useState(emptyCatalog);
   const [scanning, setScanning] = i.useState(false);
@@ -44,14 +45,16 @@ export function MusicLibrary({ input, projectId, savedRecommendation, onAnalysis
   const usage = i.useSyncExternalStore(musicUsage.subscribe, musicUsage.snapshot);
   const [randomOrder, setRandomOrder] = i.useState(true);
   const [shuffleRevision, setShuffleRevision] = i.useState(0);
-  const eligibleTracks = i.useMemo(() => excludeUsedMusic(catalog.tracks, usage.history), [catalog.tracks, usage.history]);
+  const eligibleTracks = i.useMemo(() => catalogOnly ? [] : excludeUsedMusic(catalog.tracks, usage.history), [catalogOnly, catalog.tracks, usage.history]);
   const api = globalThis.blackObsidian;
   const ready = typeof api?.getMusicLibrary === 'function';
   const catalogPages = usePages(catalog.tracks);
+  const trackById = catalogOnly ? null : musicTrackIndex(catalog.tracks);
   const keywordText = input.customKeywords || '';
+  const deferredKeywords = i.useDeferredValue(keywordText);
   const search = i.useMemo(() => {
     try {
-      const keywords = parseCustomKeywords(keywordText);
+      const keywords = parseCustomKeywords(deferredKeywords);
       const all = searchMusicTitles(catalog.tracks, keywords);
       // Keep this search's cards available for undo. Apply recent-use exclusions
       // when the user next changes the search, refreshes, or requests a new batch.
@@ -59,7 +62,7 @@ export function MusicLibrary({ input, projectId, savedRecommendation, onAnalysis
       const results = all.filter(item => eligible.has(item.track.id));
       return { keywords, results, excluded: all.length - results.length, error: '' };
     } catch (err) { return { keywords: [], results: [], excluded: 0, error: err.message }; }
-  }, [keywordText, catalog.tracks, catalog.revision, projectId, randomOrder, shuffleRevision]);
+  }, [deferredKeywords, catalog.tracks, catalog.revision, projectId, randomOrder, shuffleRevision]);
   const orderedResults = i.useMemo(() => randomOrder ? shuffleMusicResults(search.results) : search.results, [search.results, randomOrder, shuffleRevision]);
   const searchPages = usePages(orderedResults);
   i.useEffect(() => { searchPages.setPage(1); }, [keywordText, catalog.revision, randomOrder, shuffleRevision]);
@@ -79,7 +82,7 @@ export function MusicLibrary({ input, projectId, savedRecommendation, onAnalysis
     if (scanPending.current) return;
     scanPending.current = true;
     setScanning(true); setError('');
-    try { setCatalog(await operation()); setNotice('音乐索引已更新。新增或重命名音乐后，可重新分析匹配。'); }
+    try { setCatalog(await operation()); setNotice('音乐索引已更新。'); }
     catch (err) { setError(err.message || '无法读取音乐库。'); }
     finally { scanPending.current = false; setScanning(false); }
   };
@@ -94,6 +97,7 @@ export function MusicLibrary({ input, projectId, savedRecommendation, onAnalysis
   const analyze = async () => {
     if (matchState.busy) return;
     if (!input.script.trim()) { setAnalysisError('请先粘贴完整剧本。'); return; }
+    try { parseCustomKeywords(keywordText); } catch (err) { setAnalysisError(err.message); return; }
     if (search.error) { setAnalysisError(search.error); return; }
     if (!analysisReady(gemini)) { setAnalysisError('请选择可用的剧本分析模型；网页版需登录，API 连接需填写密钥。'); return; }
     setAnalysisError(''); setAnalysisNotice(''); publish({ busy: true, error: '', analyzer: analyzerName });
@@ -104,10 +108,11 @@ export function MusicLibrary({ input, projectId, savedRecommendation, onAnalysis
       const catalog = requireMusicCatalog(await api?.getMusicLibrary?.());
       throwIfAborted(request.controller.signal);
       setCatalog(catalog);
+      const currentTracks = musicTrackIndex(catalog.tracks);
       const value = await requestScriptAnalysis('library-match', { ...captured, provider: gemini.provider, model: gemini.model, tracks: excludeUsedMusic(catalog.tracks, musicUsage.snapshot().history).map(({ id, title }) => ({ id, title })) }, request.controller.signal);
       if (activeRequest !== request) return;
-      if (value.segments) value.segments = value.segments.map(segment => ({ ...segment, matches: segment.matches.map(match => ({ ...match, title: catalog.tracks.find(track => track.id === match.id)?.title || match.id })) }));
-      const record = { ...captured, revision: catalog.revision, value: { ...value, matches: (value.matches || []).map(m => ({ ...m, title: catalog.tracks.find(t => t.id === m.id)?.title || m.id })) } };
+      if (value.segments) value.segments = value.segments.map(segment => ({ ...segment, matches: segment.matches.map(match => ({ ...match, title: currentTracks.get(match.id)?.title || match.id })) }));
+      const record = { ...captured, revision: catalog.revision, value: { ...value, matches: (value.matches || []).map(m => ({ ...m, title: currentTracks.get(m.id)?.title || m.id })) } };
       let storageMessage = '';
       try { localStorage.setItem(RESULT_KEY, JSON.stringify(record)); } catch { storageMessage = '结果暂时无法保存，重启后可能需要重新分析。'; }
       onAnalysis(projectId, record);
@@ -115,11 +120,11 @@ export function MusicLibrary({ input, projectId, savedRecommendation, onAnalysis
     } catch (err) { if (activeRequest === request) publish({ busy: false, error: request.controller.signal.aborted ? '分析已中断。' : err.message || `${analyzerName} 分析失败。` }); }
     finally { if (activeRequest === request) activeRequest = null; }
   };
-  const records = [savedRecommendation, match.record];
+  const records = catalogOnly ? [] : [savedRecommendation, match.record];
   const record = records.find(r => sameLibraryRequest(r, input)) || records.find(r => r && r.script === input.script);
   const current = sameLibraryRequest(record, input);
   const result = record?.value || null;
-  const available = result?.matches?.flatMap(m => { const track = catalog.tracks.find(t => t.id === m.id); return [{ ...m, available: !!track, track: track || { id: m.id, title: m.title || '历史音乐', relativePath: '音乐当前未连接，请重新连接原音乐库。' } }]; }) || [];
+  const available = i.useMemo(() => result?.matches?.map(m => { const track = trackById.get(m.id); return { ...m, available: !!track, track: track || { id: m.id, title: m.title || '历史音乐', relativePath: '音乐当前未连接，请重新连接原音乐库。' } }; }) || [], [result, trackById]);
   const matchPages = usePages(available);
   i.useEffect(() => { catalogPages.setPage(1); }, [catalog.revision]);
   i.useEffect(() => { matchPages.setPage(1); }, [result]);
@@ -145,18 +150,29 @@ export function MusicLibrary({ input, projectId, savedRecommendation, onAnalysis
       setNotice(selected ? `已选用「${item.track.title}」，可在下方任务区导出素材。` : `已取消选用「${item.track.title}」，已移除对应任务和使用标记。`);
     } catch (err) { setError(err.message); }
   };
+  const catalogDetails = <>
+    <div className="bos-library-folders">{catalog.directories.map(folder => <div key={folder.id}><div><strong>{folder.path}</strong><small>{folder.error || `${folder.count} 首音乐`}</small></div><button type="button" aria-label={`断开音乐文件夹 ${folder.path}`} disabled={scanning} onClick={() => changeCatalog(() => api.disconnectMusicLibrary(folder.id))}>断开</button></div>)}</div>
+    {catalogOnly && folderControl}
+    {!catalog.directories.length && <p className="bos-library-empty">尚未连接音乐文件夹。以后将可用音乐放进该文件夹，刷新后即可参与匹配。</p>}
+    {catalog.warning && <p className="bos-script-warning">{catalog.warning}</p>}
+    {!!catalog.tracks.length && <details className="bos-library-index" open><summary>已收录 {catalog.tracks.length} 首音乐 · 标题索引</summary><ul aria-label="本页音乐标题">{catalogPages.visible.map(track => <li key={track.id}>{track.title}<small>{track.relativePath}</small><MusicDragButton libraryId={track.id} /></li>)}</ul><Pagination {...catalogPages} label="音乐库页码" /></details>}
+  </>;
   return <><section className={`bos-library bos-script-panel${dragging ? ' bos-library-dragging' : ''}`} aria-labelledby="bos-library-title" aria-busy={scanning}
     onDragOver={event => { if (Array.from(event.dataTransfer.types || []).includes('Files')) { event.preventDefault(); event.stopPropagation(); event.dataTransfer.dropEffect = scanning ? 'none' : 'copy'; setDragging(!scanning); } }}
     onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget)) setDragging(false); }} onDrop={dropFolders}>
-    <div className="bos-library-heading"><div><span className="bos-script-eyebrow">YOUR MUSIC LIBRARY</span><h3 id="bos-library-title">本地音乐库</h3><p>管理音乐文件夹与检索标题。支持多个文件夹与子目录。</p></div><div className="bos-script-actions"><button type="button" disabled={scanning} onClick={() => changeCatalog(() => api.connectMusicLibrary())}>{scanning ? '正在扫描…' : '连接音乐文件夹'}</button><button type="button" disabled={scanning || !catalog.directories.length} onClick={() => changeCatalog(() => api.refreshMusicLibrary())}>刷新音乐库</button><button type="button" className="bos-panel-toggle" aria-expanded={!collapsed} aria-controls="bos-library-body" onClick={toggleCollapsed}>{collapsed ? '展开本地配乐' : '收起本地配乐'} <span aria-hidden="true">{collapsed ? '⌄' : '⌃'}</span></button></div></div>
+    <div className="bos-library-heading">
+      <div><h3 id="bos-library-title">本地音乐库</h3><p>管理音乐文件夹与检索标题。支持多个文件夹与子目录。</p></div>
+      <div className="bos-script-actions">
+        <button type="button" disabled={scanning} onClick={() => changeCatalog(() => api.connectMusicLibrary())}>{scanning ? '正在扫描…' : '连接音乐文件夹'}</button>
+        <button type="button" disabled={scanning || !catalog.directories.length} onClick={() => changeCatalog(() => api.refreshMusicLibrary())}>刷新音乐库</button>
+        <button type="button" className="bos-panel-toggle" aria-expanded={!collapsed} aria-controls="bos-library-body" onClick={toggleCollapsed}>{collapsed ? '展开本地配乐' : '收起本地配乐'} <span aria-hidden="true">{collapsed ? '⌄' : '⌃'}</span></button>
+      </div>
+    </div>
     <div className="bos-library-drop-hint" role="status">{scanning ? '正在读取音乐文件夹，请稍候…' : dragging ? '松开即可连接文件夹并扫描音乐' : '拖入音乐文件夹即可自动识别，支持多个文件夹与子目录'}</div>
     <div id="bos-library-body" hidden={collapsed}>
     {error && <div className="bos-script-alert" role="alert">{error}</div>}
     {usage.error && <p className="bos-script-warning" role="alert">{usage.error}</p>}
-    <div className="bos-library-folders">{catalog.directories.map(folder => <div key={folder.id}><div><strong>{folder.path}</strong><small>{folder.error || `${folder.count} 首音乐`}</small></div><button type="button" aria-label={`断开音乐文件夹 ${folder.path}`} disabled={scanning} onClick={() => changeCatalog(() => api.disconnectMusicLibrary(folder.id))}>断开</button></div>)}</div>
-    {!catalog.directories.length && <p className="bos-library-empty">尚未连接音乐文件夹。以后将可用音乐放进该文件夹，刷新后即可参与匹配。</p>}
-    {catalog.warning && <p className="bos-script-warning">{catalog.warning}</p>}
-    {!!catalog.tracks.length && <details className="bos-library-index" open><summary>已收录 {catalog.tracks.length} 首音乐 · 标题索引</summary><ul aria-label="本页音乐标题">{catalogPages.visible.map(track => <li key={track.id}>{track.title}<small>{track.relativePath}</small><MusicDragButton libraryId={track.id} /></li>)}</ul><Pagination {...catalogPages} label="音乐库页码" /></details>}
+    {catalogDetails}
     <div className="bos-library-search">
       <label htmlFor="bos-library-search-input"><span>自定义检索关键词 <small>{keywordText.length} / {CUSTOM_KEYWORDS_LIMIT}</small></span><textarea id="bos-library-search-input" rows={2} maxLength={CUSTOM_KEYWORDS_LIMIT} value={keywordText} onChange={event => changeKeywords(event.target.value)} aria-describedby="bos-library-search-help" aria-invalid={!!search.error} placeholder="例如：悬疑，悲伤，piano，orchestral drama" /></label>
       <div className="bos-library-search-tools"><small id="bos-library-search-help">用逗号、分号或换行分隔，最多 20 个词或短语。输入后即时检索标题，命中任意词即可；本地检索不调用 AI。</small><button type="button" disabled={!keywordText} onClick={() => changeKeywords('')}>清空关键词</button></div>
@@ -165,7 +181,7 @@ export function MusicLibrary({ input, projectId, savedRecommendation, onAnalysis
       {!!search.keywords.length && <details className="bos-library-search-results" open>
         <summary>本地标题检索 · {search.results.length} 首 · 可直接试听选用</summary>
         <div className="bos-library-random-tools"><div className="bos-script-actions" role="group" aria-label="检索结果排序"><button type="button" aria-pressed={randomOrder} onClick={() => { setRandomOrder(true); setShuffleRevision(value => value + 1); }} disabled={!search.results.length}>{randomOrder ? '随机换一批' : '随机排序'}</button><button type="button" aria-pressed={!randomOrder} onClick={() => setRandomOrder(false)} disabled={!search.results.length}>按匹配度</button></div><small>已避开最近使用中的 {search.excluded} 首匹配音乐 · 每页 5 首</small></div>
-        {!search.results.length && <p className="bos-library-empty">{search.excluded ? '匹配的音乐都在最近使用记录中，已自动避开。可更换关键词或添加其他音乐。' : catalog.tracks.length ? `没有标题命中这些关键词。可尝试同义词、英文名称，或使用下方 ${analyzerName} 结合剧情匹配。` : '请先连接音乐文件夹。'}</p>}
+        {!search.results.length && <p className="bos-library-empty">{search.excluded ? '匹配的音乐都在最近使用记录中，已自动避开。可更换关键词或添加其他音乐。' : catalog.tracks.length ? '没有标题命中这些关键词。可尝试同义词或英文名称。' : '请先连接音乐文件夹。'}</p>}
         {searchPages.visible.map((item, index) => <article className="bos-library-match" key={item.track.id}><div className="bos-library-match-title"><span>{String((searchPages.page - 1) * 5 + index + 1).padStart(2, '0')}</span><div><h4>{item.track.title}</h4><small>{item.track.relativePath}</small></div><button type="button" aria-pressed={isSelected(item.track)} disabled={!isSelected(item.track) && (!input.script.trim() || scanning)} title={isSelected(item.track) ? '再次点击取消选用' : !input.script.trim() ? '粘贴剧本后可选用并导出素材' : '选用这首本地音乐'} onClick={() => useSearchTrack(item)}>{isSelected(item.track) ? '已选用 · 点击取消' : '选用此音乐'}</button></div><p>标题命中：{item.keywords.join(' · ')}</p><audio controls preload="none" src={`/local-music/${item.track.id}`} aria-label={`检索试听 ${item.track.title}`} /><div className="bos-library-use-tools"><MusicDragButton libraryId={item.track.id} /><button type="button" aria-pressed={usage.history.some(track => track.id === item.track.id)} title="再次点击可取消使用标记" onClick={() => markUsed(item.track)}>{usage.history.some(track => track.id === item.track.id) ? '已标记使用' : '标记已使用'}</button></div></article>)}
         {!!search.results.length && <Pagination {...searchPages} label="自定义检索结果页码" />}
       </details>}
@@ -173,7 +189,7 @@ export function MusicLibrary({ input, projectId, savedRecommendation, onAnalysis
     {notice && <p role="status" className="bos-script-message">{notice}</p>}
     </div>
   </section>
-  <MusicUsageHistory tracks={catalog.tracks} />
+  {!catalogOnly && <><MusicUsageHistory tracks={catalog.tracks} />
   <section className="bos-library bos-script-panel bos-music-analysis-panel" aria-labelledby="bos-music-analysis-title">
     <div className="bos-library-heading"><div><span className="bos-script-eyebrow">STORY SOUNDTRACK</span><h3 id="bos-music-analysis-title">分析配乐</h3><p>使用当前剧本与所选模型，提取关键词并推荐整篇或各情节的配乐。</p></div><div className="bos-script-actions"><span role="status">{match.busy ? `${analysisName(match.analyzer || analyzerName)} 正在分析…` : result ? '已有推荐' : '等待分析'}</span><button type="button" className="bos-panel-toggle" aria-expanded={!analysisCollapsed} aria-controls="bos-music-analysis-body" onClick={toggleAnalysisCollapsed}>{analysisCollapsed ? '展开分析配乐' : '收起分析配乐'} <span aria-hidden="true">{analysisCollapsed ? '⌄' : '⌃'}</span></button></div></div>
     <div id="bos-music-analysis-body" hidden={analysisCollapsed}>
@@ -197,5 +213,5 @@ export function MusicLibrary({ input, projectId, savedRecommendation, onAnalysis
     </div>}
     {analysisNotice && <p role="status" className="bos-script-message">{analysisNotice}</p>}
     </div>
-  </section></>;
+  </section></>}</>;
 }

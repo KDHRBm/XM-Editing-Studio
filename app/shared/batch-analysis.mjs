@@ -212,6 +212,11 @@ export function createBatchAnalysisQueue({ load, save, analyze, extract = task =
                 update(result.id,result.error?{...shared,status:'error',error:result.error,rawAnalysis:typeof result.rawAnalysis==='string'?result.rawAnalysis.slice(0,200000):undefined}:{...shared,status:'complete',error:'',rawAnalysis:undefined,operation:'analyze',result:result.value,revision:result.revision,analyzer:result.analyzer,completedAt:new Date().toISOString()});
               }
               await persist();
+              const halt = results.find(result => result.haltReason);
+              if (halt) {
+                publish({ error: halt.haltReason });
+                break;
+              }
               if(results.some(result=>result.error))break;
             } catch (error) {
               for (const task of group) update(task.id, { status: token !== generation || controller.signal.aborted ? 'paused' : 'error', error: token !== generation ? '' : error.message, rawAnalysis:task===group[0]&&typeof error.rawAnalysis==='string'?error.rawAnalysis.slice(0,200000):undefined, ...(error.usage ? {usageHistory:[...(state.tasks.find(t=>t.id===task.id)?.usageHistory||[]),error.usage].slice(-30)} : {}) });

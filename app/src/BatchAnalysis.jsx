@@ -135,7 +135,7 @@ function TaskDialog({ task, preserve, catalog, busy, analyzerName, webAnalysis, 
         <label><span>本集配乐方式</span><select aria-label="本集配乐分析方式" disabled={busy || submitting} value={options.segmented ? 'segments' : 'whole'} onChange={event => changeOptions({ segmented: event.target.value === 'segments' })}><option value="whole">整段分析</option><option value="segments">多段分析</option></select></label>
         {options.segmented && <label><span>最多情节数</span><select aria-label="本集配乐段数" disabled={busy || submitting} value={options.segmentCount} onChange={event => changeOptions({ segmentCount: Number(event.target.value) })}>{[2,3,4,5,6].map(n => <option key={n} value={n}>{n} 段</option>)}</select></label>}
         <button type="button" className="bos-script-primary" disabled={busy || submitting} onClick={reanalyze}>{analyzing ? '正在分析…' : options.segmented ? '重新分析多段音乐' : '重新分析整段音乐'}</button>
-        {onSupplement && <button type="button" disabled={busy || submitting} title="保留已有剧情分段与有效推荐，仅调用 API 补选缺失音乐" onClick={async () => {
+        {onSupplement && <button type="button" disabled={busy || submitting} title="保留已有剧情分段与有效推荐，仅补选缺失音乐" onClick={async () => {
           if (busy || retryLock.current) return;
           retryLock.current = true; setSubmitting(true); setTab('music'); setNotice('');
           try { await onSupplement(task); setNotice('补选已结束，请查看各段结果；已有剧情分段保持不变。'); }
@@ -174,7 +174,11 @@ export function BatchAnalysis({ active, providers, onNavigate }) {
   const supportsFast = ['deepseek', 'deepseek-relay'].includes(model.provider?.protocol);
   const effectiveSettings = {...settings, analysisMode:supportsFast ? settings.analysisMode : 'standard'};
   const selectMode = analysisMode => { setSettings(value=>({...value,analysisMode,...(analysisMode === 'targeted' ? {segmented:true,segmentCount:6} : {})})); try { localStorage.setItem(PREFERENCES,JSON.stringify({...preferences(),analysisMode})); } catch { setError('推荐数量无法保存，当前选择仍有效。'); } };
-  const canSupplement = task => ['deepseek','deepseek-relay'].includes(models.find(m=>m.key===task.settings.analyzerKey)?.provider?.protocol) && needsMusicSupplement(task);
+  const canSupplement = task => {
+    const provider = models.find(model => model.key === task.settings.analyzerKey)?.provider;
+    if (provider?.webId === 'dsh') return !!task.result?.segments?.length && (needsMusicSupplement(task) || task.status === 'complete' && hasInvalidMusic(task.result));
+    return ['deepseek', 'deepseek-relay'].includes(provider?.protocol) && needsMusicSupplement(task);
+  };
   const deepseek = models.find(item => webAnalyzer(item)?.provider.webId === 'deepseek');
   const busy = state.running || !!state.activeIds.length;
   const currentProject = state.projects.find(p => p.id === state.activeProjectId);
@@ -404,6 +408,8 @@ export function BatchProgressCard({ state, providers, onNavigate }) {
     <div className="bos-batch-api-status" role="status"><span className={running ? 'bos-batch-api-live' : ''} aria-hidden="true" />{message}</div>
     <div className="bos-batch-api-count"><span>已完成 {progress.completed} / {progress.total} 集</span><span>{Math.round(progress.completed / progress.total * 100)}%</span></div>
     <div className="bos-batch-api-track" role="progressbar" aria-label="本次剧本分析进度" aria-valuemin={0} aria-valuemax={progress.total} aria-valuenow={progress.completed}><span style={{ width: `${progress.completed / progress.total * 100}%` }} /></div>
-    <footer>{running ? <><small>{progress.active ? '本批结果返回并保存后，已完成集数会一次更新。' : '正在等待下一批开始。'}</small><button type="button" onClick={() => batchQueue.pause()}><PauseNavIcon size={14} />中断</button></> : <><small>{progress.status === 'complete' ? '结果已保存到对应剧目' : '已完成的集数保持不变'}</small><button type="button" onClick={() => { onNavigate('batch'); batchQueue.dismissProgress(); }}>查看任务</button></>}</footer>
+    <footer>{running ? <>{progress.webProvider
+      ? <button type="button" onClick={() => { onNavigate('webai'); window.dispatchEvent(new CustomEvent('xm-open-web-ai', { detail: progress.webProvider })); }}>查看分析网页</button>
+      : <small>{progress.active ? '本批结果返回并保存后，已完成集数会一次更新。' : '正在等待下一批开始。'}</small>}<button type="button" onClick={() => batchQueue.pause()}><PauseNavIcon size={14} />中断</button></> : <><small>{progress.status === 'complete' ? '结果已保存到对应剧目' : '已完成的集数保持不变'}</small><button type="button" onClick={() => { onNavigate('batch'); batchQueue.dismissProgress(); }}>查看任务</button></>}</footer>
   </aside>;
 }

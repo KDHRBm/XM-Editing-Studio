@@ -150,6 +150,16 @@ async function hostFixture(t, overrides = {}) {
   return { host, children, commands, progress, exportEvents, recordingEvents, emit, minimized: () => minimized };
 }
 
+test('local scan and coordinate reuse need no AI credentials or provider call', async t => {
+  const calls = [];
+  const f = await hostFixture(t, { requestAI: async () => { calls.push('ai'); throw Error('must not request AI'); } });
+  await f.host.run('scan', { localScan: true });
+  assert.deepEqual(f.commands.at(-1).args, { localScan: true });
+  await f.host.run('scan', { localScan: true, reuseLocalScan: true });
+  assert.deepEqual(f.commands.at(-1).args, { localScan: true, reuseLocalScan: true });
+  assert.deepEqual(calls, []);
+});
+
 test('DeepSeek scan routes screenshots through official web and preserves Gemini rename connection', async t => {
   const webCalls = [], apiCalls = []; let closed = 0;
   const f = await hostFixture(t, { webScan: { request: async (input, signal, report) => { webCalls.push({ input, signal }); report('DeepSeek 正在扫描'); return '{"drafts":[]}'; }, close: () => { closed++; }, dispose() {} }, requestAI: async (...args) => { apiCalls.push(args); return '[]'; } });
@@ -229,6 +239,33 @@ test('export worker events preserve counts, reject invalid data and ignore late 
   assert.deepEqual(f.exportEvents[0].avoid, [[100,200]]);
   assert.equal(f.exportEvents[1].draftName, '第2集');
   assert.equal(f.exportEvents.at(-1).completed, 1);
+});
+
+test('dual export forwards seven or eight recording steps and mode-specific completion', async t => {
+  const f = await hostFixture(t);
+  const event = {event:'recording-progress',id:'dual-record',stage:'preparing',mode:'dual_subtitle',total:7,current:1,completed:0,step:'export',message:'F8'};
+  f.emit(event); f.emit({...event,stage:'recording',current:4,completed:3,step:'hide_subtitles'});
+  for (const total of [4,6,8]) f.emit({...event,stage:'recording',total});
+  f.emit({...event,stage:'complete',current:7,completed:7,step:''});
+  assert.deepEqual(f.recordingEvents.map(item=>item.current),[1,4,7]);
+  const waitEvent = {...event,id:'dual-wait-record',mode:'dual_wait_close',total:8};
+  f.emit(waitEvent);
+  f.emit({...waitEvent,stage:'recording',total:7});
+  f.emit({...waitEvent,stage:'recording',current:7,completed:6,step:'clean_close_btn'});
+  f.emit({...waitEvent,stage:'complete',current:8,completed:8,step:''});
+  assert.deepEqual(f.recordingEvents.slice(3).map(item=>item.current),[1,7,8]);
+  const task = {event:'export-progress',id:'dual-export',stage:'preparing',mode:'dual_subtitle',total:2,current:0,completed:0,message:'开始'};
+  f.emit(task);
+  f.emit({...task,stage:'complete',current:2,completed:2,message:'成片已完成，无字幕版正在后台导出'});
+  assert.equal(f.exportEvents.at(-1).mode,'dual_subtitle');
+  assert.equal(f.exportEvents.at(-1).completed,2);
+  assert.match(f.exportEvents.at(-1).message,/正在后台导出/);
+  const waitTask = {...task,id:'dual-wait-export',mode:'dual_wait_close'};
+  f.emit(waitTask);
+  f.emit({...waitTask,stage:'complete',current:2,completed:2,message:'两版均已完成，已关闭草稿并返回首页'});
+  assert.equal(f.exportEvents.at(-1).mode,'dual_wait_close');
+  assert.equal(f.exportEvents.at(-1).completed,2);
+  assert.match(f.exportEvents.at(-1).message,/两版均已完成.*已关闭草稿/);
 });
 
 test('unexpected worker exit turns an active export card into an error card', async t => {

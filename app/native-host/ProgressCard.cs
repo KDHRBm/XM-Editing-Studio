@@ -90,7 +90,9 @@ namespace XM.Native {
             string stage = status == "paused" ? "cancelled" : status == "running" ? active > 0 ? "running" : "preparing" : status;
             string message = status == "running" ? active > 0 ? phaseText + " · 当前 " + range + " · 本次共 " + total + " 集。模型返回并保存后，已完成集数会更新。" : "正在准备下一批 · 已保存 " + completed + "/" + total + " 集"
                 : status == "complete" ? "剧本分析完成，已保存 " + completed + "/" + total + " 集" : status == "paused" ? "分析已中断，已完成 " + completed + "/" + total + " 集" : "分析未完成，已完成 " + completed + "/" + total + " 集";
-            ShowProgress(J.Obj("id", id, "operation", "batch", "stage", stage, "phase", phase, "message", message, "model", model.Length > 80 ? model.Substring(0, 80) : model, "total", total, "completed", completed, "batchFirst", first, "batchLast", last, "batchSize", batchSize, "startedAt", J.Num(value, "startedAt", J.Now())));
+            string webProvider = J.Str(value, "webProvider");
+            if (!new[] { "deepseek", "doubao", "qwen", "kimi", "dsh" }.Contains(webProvider)) webProvider = "";
+            ShowProgress(J.Obj("id", id, "operation", "batch", "stage", stage, "phase", phase, "message", message, "model", model.Length > 80 ? model.Substring(0, 80) : model, "webProvider", webProvider, "total", total, "completed", completed, "batchFirst", first, "batchLast", last, "batchSize", batchSize, "startedAt", J.Num(value, "startedAt", J.Now())));
         }
         private async void ShowProgress(object state) {
             bool fresh = J.Str(state, "id") != J.Str(currentProgress, "id"), wasTerminal = !fresh && Terminal(currentProgress);
@@ -136,7 +138,15 @@ namespace XM.Native {
                 if (action == "stop") { Emit("bos:batch-analysis-stop", null); return null; }
                 progressDismissed = true; if (progressWindow != null) progressWindow.Hide();
                 if (Terminal(currentProgress)) Emit("bos:batch-analysis-dismiss", null);
-                if (action == "open") { OpenMain(); Emit("bos:tray-navigate", "batch"); }
+                if (action == "open") {
+                    OpenMain();
+                    string provider = J.Str(currentProgress, "webProvider");
+                    if (!Terminal(currentProgress) && provider.Length > 0) {
+                        Emit("bos:open-web-ai", provider);
+                        progressDismissed = false;
+                        if (progressWindow != null) progressWindow.ShowInactive();
+                    } else Emit("bos:tray-navigate", "batch");
+                }
                 return null;
             }
             if (action == "stop") { Emit("bos:native-ai-cancel", null); if (jyAiView != null && jyAiView != MainView) Emit("bos:native-ai-cancel", null, jyAiView); jyState = await jyEngine.Call("stop"); return jyState; }

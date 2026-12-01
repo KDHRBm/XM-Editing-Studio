@@ -7,6 +7,8 @@ namespace XM.Native {
         // This fixture has no UI window; keep scans/persistence real and suppress view notifications.
         internal StudioHost(string testProfile) { DataDir = testProfile; Exiting = true; InitLibrary(); }
         internal object TestConnect(string[] folders) { return ConnectMusicFolders(folders).GetAwaiter().GetResult(); }
+        internal object TestCatalog() { return ReadLibrary().GetAwaiter().GetResult(); }
+        internal object TestRefresh() { return RefreshLibrary().GetAwaiter().GetResult(); }
         internal string TestMusicTitle(string file) { return MusicTitle(file); }
         internal object TestAddFolders(params string[] folders) { return AddQuickFolders(folders).GetAwaiter().GetResult(); }
         internal object TestRemoveFolder(string id) { return QuickLaunch("removeFolder",id).GetAwaiter().GetResult(); }
@@ -64,6 +66,16 @@ internal static class NativeMusicLibraryIntegration {
                 Check(File.ReadAllText(Path.Combine(profile,"music-library.json"))==saved,"Invalid drop leaves persisted configuration unchanged");
                 File.WriteAllText(Path.Combine(nested,"新音乐.flac"),"fixture");
                 Check(J.Arr(J.Get(host.TestConnect(new[]{music}),"tracks")).Length==3,"Repeat drop rescans newly added music");
+            }
+            string indexFile=Path.Combine(profile,"music-library-index.json");
+            var lastIndex=J.Get(J.Read(indexFile,null),"catalog");
+            Check(J.Arr(J.Get(lastIndex,"tracks")).Length==3,"Successful scan writes the reusable index");
+            File.WriteAllText(Path.Combine(nested,"启动后新增.mp3"),"fixture");
+            using(var host=new StudioHost(profile)) {
+                var firstCatalog=host.TestCatalog();
+                int firstCount=J.Arr(J.Get(firstCatalog,"tracks")).Length;
+                Check(firstCount==3 || firstCount==4,"Startup exposes the cached catalog or an already completed refresh");
+                Check(J.Arr(J.Get(host.TestRefresh(),"tracks")).Length==4,"Background refresh discovers new files");
             }
             string crowded=Path.Combine(root,"crowded"), secondary=Path.Combine(root,"E music");
             Directory.CreateDirectory(crowded); Directory.CreateDirectory(secondary);

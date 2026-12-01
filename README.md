@@ -1,12 +1,12 @@
 # XM剪辑台
 
-**1.6.5** 新增公司 DSH 入口与自动分析，优化 Skill 配乐提示词、中文推荐理由和候选筛选，修复单集详情挡住网页分析及旧版 WebView2 请求超时兼容。提供完整安装包及原版 **1.6.1 / 1.6.2 / 1.6.3 / 1.6.4 → 1.6.5** 累计增量更新。详见 [1.6.5 更新说明](CHANGELOG-1.6.5.md)。
+**1.7.0** 新增视频修复，累计更新双版导出、字幕轨定位、草稿扫描、工作空间、网页配乐和本地 Ollama。详见 [1.7.0 更新说明](CHANGELOG-1.7.0.md)。
 
 **把剧本、字幕、音乐和剪映常用工具放进一个工作台。**
 
 XM剪辑台面向短剧剪辑与批量制作：粘贴剧本，整理中文／英文／西语台词，按整篇或不同情节分析配乐，在本地音乐库里找合适的音乐，或交给 Suno 生成，再继续完成样片水印和剪映工程处理。
 
-[下载安装](https://kdhrbm.github.io/XM-Editing-Studio-Website/) · [更新说明](CHANGELOG-1.6.5.md) · [查看源码](app) · [参与开发](CONTRIBUTING.md) · [反馈问题](https://github.com/KDHRBm/XM-Editing-Studio/issues)
+[下载安装](https://github.com/KDHRBm/XM-Editing-Studio/releases/latest) · [更新说明](CHANGELOG-1.7.0.md) · [查看源码](app) · [参与开发](CONTRIBUTING.md) · [反馈问题](https://github.com/KDHRBm/XM-Editing-Studio/issues)
 
 ## 剪辑台能做什么
 
@@ -114,7 +114,7 @@ XM剪辑台面向短剧剪辑与批量制作：粘贴剧本，整理中文／英
 
 | 下载 | 适用情况 |
 | --- | --- |
-| [1.6.5 完整安装包](https://github.com/KDHRBm/XM-Editing-Studio/releases/download/v1.6.5/XM-Editing-Studio-1.6.5-Windows-x64-Setup.exe) | 首次安装；包含当前全部功能 |
+| [1.7.0 完整安装包](https://github.com/KDHRBm/XM-Editing-Studio/releases/download/v1.7.0/XM-Editing-Studio-1.7.0-Windows-x64-Setup.exe) | 首次安装或原目录升级 |
 | [1.6.1 → 1.6.5 增量包](https://github.com/KDHRBm/XM-Editing-Studio/releases/download/v1.6.5/XM-Editing-Studio-1.6.1-to-1.6.5-Incremental-20261118.zip) | 已安装原版 1.6.1 / 1.6.2 / 1.6.3 / 1.6.4（含补充版）时使用 |
 | [1.6.5 更新说明](CHANGELOG-1.6.5.md) | 公司 DSH、Skill 配乐提示词、网页衔接与请求兼容修复 |
 | [1.2 → 1.3 历史更新说明](CHANGELOG-1.3.0.md) | 查看此前功能变化 |
@@ -143,10 +143,10 @@ XM剪辑台面向短剧剪辑与批量制作：粘贴剧本，整理中文／英
 
 历史 `v1.3.0` 标签保留原始发布记录，`v1.3.0-source` 标签对应首次公开源码快照；后续源码修订请使用 `main` 分支。程序安装包与源码是不同交付物。
 
-**1.6.5 完整安装包**包含此前累计改进，安装后无需再叠加旧更新包。`v1.6.5` 标签对应本次发布源码。
+**1.7.0 完整安装包**包含此前累计改进，安装后无需再叠加旧更新包。`v1.7.0` 标签对应本次发布源码。
 
 ## 验证与来源
 
-本次发布检查见 [1.6.5 验证记录](VERIFICATION-1.6.5.md)，开发构建步骤见 [开发说明](docs/DEVELOPMENT.md)。未分别在 Windows 10、Windows 11 两台实机验证，也未消耗付费额度测试真实生成。
+开发构建步骤见 [开发说明](docs/DEVELOPMENT.md)，历史发布检查见 [1.6.5 验证记录](VERIFICATION-1.6.5.md)。
 
 第三方来源与许可见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) 和 [源码来源说明](docs/SOURCE-PROVENANCE.md)。源码公开不改变第三方组件原有许可，也不代表官方平台背书。仓库不包含个人 API 密钥、登录数据、剧本或音乐素材。

@@ -156,12 +156,12 @@ test('manual DeepSeek batch fills prompts without sending and imports the final 
   assert.equal(host.snapshot(), null);
 });
 
-test('manual DeepSeek imports each music answer and fills the follow-up prompt without reading or sending it', async () => {
+for (const searchNextWindow of [false, true]) test(`manual DeepSeek fills ${searchNextWindow ? 'the next candidate window' : 'the follow-up correction'} without reading or sending it`, async () => {
   let token = 0, time = 0;
   const stages = [], commands = [], failures = [];
   const batch = {
     episodes: [{ id: 'episode-1', episodeNumber: 1, title: '第1集', script: '第1集\n林夏和陈默在雨夜重逢。' }],
-    tracks: Array.from({ length: 6 }, (_, index) => ({ id: `warm-${index + 1}`, title: `温暖钢琴${index + 1}` })),
+    tracks: Array.from({ length: searchNextWindow ? 65 : 6 }, (_, index) => ({ id: `warm-${index + 1}`, title: `温暖钢琴${index + 1}` })),
   };
   const host = createWebAnalysis({
     uuid: () => `manual-auto-${++token}`,
@@ -176,7 +176,9 @@ test('manual DeepSeek imports each music answer and fills the follow-up prompt w
         if (command.command === 'send') throw new Error('manual workflow must never send');
         if (command.command === 'fill') {
           if (command.token !== 'manual-auto-1') {
-            const result = { episodes: [{ id: 'episode-1', matches: (command.token === 'manual-auto-2' ? [1] : [2, 3, 4, 5, 6]).map(index => ({ ref: `M${index}`, reason: '林夏和陈默在雨夜重逢，温暖钢琴承接释然情绪。' })), noMatchReason: '' }] };
+            const firstMatch = command.token === 'manual-auto-2';
+            const refs = searchNextWindow ? (firstMatch ? [] : [1, 2, 3, 4, 5]) : (firstMatch ? [1] : [2, 3, 4, 5, 6]);
+            const result = { episodes: [{ id: 'episode-1', matches: refs.map(index => ({ ref: `M${index}`, reason: '林夏和陈默在雨夜重逢，温暖钢琴承接释然情绪。' })), noMatchReason: refs.length ? '' : '候选曲名与情节氛围不符。' }] };
             setImmediate(() => { void host.action('manual-auto-request-123', 'import', JSON.stringify({ xmTaskId: command.token, result })).catch(error => failures.push(error)); });
           }
           return { state: 'filled' };
@@ -188,12 +190,12 @@ test('manual DeepSeek imports each music answer and fills the follow-up prompt w
     },
   });
   const result = await host.run({ id: 'manual-auto-request-123', provider: 'deepseek', purpose: 'batch-library-match', input: batch, manualWeb: true });
-  assert.equal(result.episodes[0].value.matches.length, 6);
-  assert.equal(result.episodes[0].value.matches[0].id, 'warm-1');
+  assert.equal(result.episodes[0].value.matches.length, searchNextWindow ? 5 : 6);
+  assert.equal(result.episodes[0].value.matches[0].id, searchNextWindow ? 'warm-61' : 'warm-1');
   assert.deepEqual(commands.filter(command => command === 'fill'), ['fill', 'fill', 'fill']);
   assert.equal(commands.includes('send'), false);
   assert.deepEqual(failures, []);
-  assert(stages.some(stage => stage.startsWith('联合补充与纠正')));
+  assert(stages.some(stage => stage.startsWith(searchNextWindow ? '顺延匹配' : '联合补充与纠正')));
   assert.equal(host.snapshot(), null);
 });
 
@@ -433,32 +435,34 @@ const saved = new Map(); globalThis.localStorage = { getItem: key => saved.get(k
 let slots = [], cursor = 0;
 globalThis.i = { createElement: (type, props, ...children) => ({ type, props: props || {}, children }), useState(initial) { const at = cursor++; if (!(at in slots)) slots[at] = typeof initial === 'function' ? initial() : initial; return [slots[at], value => { slots[at] = value; }]; }, useRef: value => ({ current: value }), useEffect: () => {}, useMemo: fn => fn(), useSyncExternalStore: (_subscribe, snapshot) => snapshot() };
 const built = await build({ entryPoints: ['app/src/upgrade.jsx'], bundle: true, write: false, format: 'esm', jsxFactory: 'i.createElement', jsxFragment: 'i.Fragment' });
+// This synchronous render harness has no scheduled React updates to defer.
+globalThis.i.useDeferredValue = value => value;
+globalThis.i.useLayoutEffect = () => {};
+globalThis.i.useCallback = fn => fn;
 const ui = await import('data:text/javascript;base64,' + Buffer.from(built.outputFiles[0].text).toString('base64'));
 const nodes = tree => !tree || typeof tree !== 'object' ? [] : [tree, ...(tree.children || []).flat(Infinity).flatMap(nodes)];
 const textOf = tree => typeof tree === 'string' ? tree : (tree?.children || []).flat(Infinity).map(textOf).join('');
-test('workspace selector includes built-in websites and updates guide and matching button labels', () => {
+test('workspace keeps its Suno analyzer selector and presents a search-only local catalog', () => {
   const props = { providers: [{ id: 'g', protocol: 'gemini', name: 'Gemini API', apiKey: 'secret', models: ['gemini-3.7-flash-thinking-high'] }], automation: { queue: {}, jobs: [], running: false }, onNavigate: () => {} };
   const render = () => { cursor = 0; return ui.ScriptAutomation(props); };
   let tree = render(); const picker = nodes(tree).find(n => n.props['aria-label'] === '剧本分析模型');
   assert.match(textOf(picker), /DeepSeek 官方网页版 · 无需配置/); assert.match(textOf(picker), /豆包 官方网页版 · 无需配置/);
   for (const model of [WEB_ANALYZERS[0], WEB_ANALYZERS[1], { key: 'g::gemini-3.7-flash-thinking-high', model: 'gemini-3.7-flash-thinking-high' }]) {
     picker.props.onChange({ target: { value: model.key } }); tree = render(); const name = analysisName(model);
-    let settings = nodes(tree).find(n => n.props.settings)?.props.settings;
-    nodes(settings).find(n => n.props['aria-label'] === '本地匹配分析模型').props.onChange({ target: { value: model.key } }); tree = render();
     assert.match(textOf(tree), new RegExp(name + ' 分析使用官方网页账号额度|开始后会调用 ' + name + ' 与 Suno 服务'));
     assert.match(textOf(picker), /gemini-3\.7-flash-thinking-high/);
     assert.doesNotMatch(textOf(tree).replace(textOf(picker), ''), /gemini-3\.7-flash-thinking-high/);
-    const libraryNode = nodes(tree).find(n => typeof n.type === 'function' && n.props.onAnalysis && n.props.segmentJob);
+    const libraryNode = nodes(tree).find(n => typeof n.type === 'function' && n.props.catalogOnly);
     assert(libraryNode); slots = []; cursor = 0;
     const library = libraryNode.type(libraryNode.props);
-    assert.match(textOf(library), new RegExp(name + ' 识别剧本关键词并匹配'));
-    const localPicker = nodes(library).find(n => n.props['aria-label'] === '本地匹配分析模型');
-    assert.match(textOf(localPicker), /gemini-3\.7-flash-thinking-high/);
-    assert.doesNotMatch(textOf(library).replace(textOf(localPicker), ''), /gemini-3\.7-flash-thinking-high/);
+    assert.match(textOf(library), /自定义检索关键词/);
+    assert.match(textOf(library), /剪映素材文件夹/);
+    assert.doesNotMatch(textOf(library), /历史使用音乐|分析配乐|本地匹配分析模型/);
     const sunoPanel = nodes(tree).find(n => n.props.className === 'bos-script-panel bos-script-config');
     assert.match(textOf(sunoPanel), /02 \/ Suno 生成配乐/);
     assert.doesNotMatch(textOf(sunoPanel), /本地音乐匹配|剪映素材文件夹|选用已有音乐/);
     assert.match(textOf(sunoPanel), /音乐保存目录/);
+    assert(nodes(sunoPanel).some(n => n.props['aria-label'] === 'Suno 音乐模型'));
     if (!model.key.startsWith('webai:')) assert.equal(name, 'Gemini');
     slots = [];
   }

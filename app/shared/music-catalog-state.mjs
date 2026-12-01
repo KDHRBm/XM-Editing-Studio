@@ -5,18 +5,41 @@ export function requireMusicCatalog(catalog) {
   return catalog;
 }
 
-export function watchMusicCatalog(api, { onCatalog, onError, onLoading }) {
-  let live = true, received = false;
-  const stop = api?.onMusicLibraryChanged?.(catalog => {
-    if (!live) return;
-    received = true; onCatalog(catalog); onLoading(false);
-  });
-  onLoading(true);
-  Promise.resolve().then(() => {
-    if (!api?.getMusicLibrary) throw new Error('音乐库接口尚未就绪，请重新打开剪辑台。');
-    return api.getMusicLibrary();
-  }).then(catalog => { if (live && !received) onCatalog(catalog); })
-    .catch(error => { if (live && !received) onError(error.message || '无法读取音乐库，请刷新重试。'); })
-    .finally(() => { if (live) onLoading(false); });
-  return () => { live = false; stop?.(); };
+const catalogs = new WeakMap();
+export function watchMusicCatalog(api, listener) {
+  if (!api || typeof api.getMusicLibrary !== 'function') {
+    listener.onError('音乐库接口尚未就绪，请重新打开剪辑台。'); listener.onLoading(false);
+    return () => {};
+  }
+  let shared = catalogs.get(api);
+  if (!shared) {
+    shared = { listeners: new Set(), catalog: null, loading: true, received: false, error: '', live: true };
+    catalogs.set(api, shared);
+    const publish = catalog => {
+      shared.catalog = catalog; shared.loading = false; shared.error = '';
+      for (const item of shared.listeners) { item.onCatalog(catalog); item.onLoading(false); }
+    };
+    shared.stop = api.onMusicLibraryChanged?.(catalog => {
+      if (!shared.live) return;
+      shared.received = true; publish(catalog);
+    });
+    Promise.resolve().then(() => api.getMusicLibrary())
+      .then(catalog => { if (shared.live && !shared.received) publish(catalog); })
+      .catch(error => {
+        if (!shared.live || shared.received) return;
+        shared.error = error.message || '无法读取音乐库，请刷新重试。';
+        for (const item of shared.listeners) item.onError(shared.error);
+      }).finally(() => {
+        shared.loading = false;
+        if (shared.live) for (const item of shared.listeners) item.onLoading(false);
+      });
+  }
+  shared.listeners.add(listener);
+  if (shared.catalog) listener.onCatalog(shared.catalog);
+  if (shared.error) listener.onError(shared.error);
+  listener.onLoading(shared.loading);
+  return () => {
+    shared.listeners.delete(listener);
+    if (!shared.listeners.size) { shared.live = false; shared.stop?.(); catalogs.delete(api); }
+  };
 }

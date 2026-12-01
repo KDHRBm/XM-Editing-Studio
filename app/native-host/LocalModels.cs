@@ -10,7 +10,9 @@ using System.Threading.Tasks;
 
 namespace XM.Native {
     internal sealed partial class StudioHost {
-        private const string LocalModelHost = "http://127.0.0.1:11435";
+        private int localModelPort = LocalModelPort.Default;
+        private string LocalModelHost { get { return "http://127.0.0.1:" + localModelPort; } }
+        private HttpClient localModelHttp = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
         private static readonly string[] LocalModelNames = { "qwen3.5:4b", "qwen3.5:9b", "deepseek-r1:1.5b", "deepseek-r1:7b", "deepseek-r1:14b", "deepseek-r1:32b", "deepseek-r1:70b" };
         private readonly SemaphoreSlim localModelGate = new SemaphoreSlim(1, 1);
         private readonly SemaphoreSlim localStartGate = new SemaphoreSlim(1, 1);
@@ -27,21 +29,33 @@ namespace XM.Native {
             localModelProgress = J.Obj("stage", stage, "message", message, "completed", completed, "total", total);
             Emit("bos:local-model-progress", localModelProgress);
         }
+        private bool OwnsLocalModelListener() {
+            var process = localModelServer;
+            return process != null && !process.HasExited && LocalModelPort.IsOwned(localModelPort, process.Id);
+        }
+        private async Task<object[]> ReadLocalModelTags(CancellationToken token) {
+            if (!OwnsLocalModelListener()) return null;
+            try {
+                using (var cts = CancellationTokenSource.CreateLinkedTokenSource(token)) {
+                    cts.CancelAfter(1500);
+                    using (var response = await localModelHttp.GetAsync(LocalModelHost + "/api/tags", cts.Token)) {
+                        if (!response.IsSuccessStatusCode) return null;
+                        var payload = J.Decode(await response.Content.ReadAsStringAsync());
+                        if (!(J.Get(payload, "models") is System.Collections.IList) || !OwnsLocalModelListener()) return null;
+                        return J.Arr(J.Get(payload, "models")).Select(item => (object)J.Str(item, "name")).ToArray();
+                    }
+                }
+            } catch (HttpRequestException) { return null; }
+            catch (OperationCanceledException) { token.ThrowIfCancellationRequested(); return null; }
+            catch (ArgumentException) { return null; }
+        }
         private async Task<object> LocalModelStatus() {
             object inventory = await Task.Run(() => LocalModelInventory.Read(LocalModelsPath));
             object[] details = J.Arr(J.Get(inventory, "models"));
             object[] models = details.Where(item => J.Bool(item, "complete")).Select(item => (object)J.Str(item, "name")).ToArray();
-            bool running = false;
-            try {
-                using (var cts = new CancellationTokenSource(1500))
-                using (var response = await http.GetAsync(LocalModelHost + "/api/tags", cts.Token)) {
-                    if (response.IsSuccessStatusCode) {
-                        var payload = J.Decode(await response.Content.ReadAsStringAsync());
-                        models = models.Concat(J.Arr(J.Get(payload, "models")).Select(item => (object)J.Str(item, "name"))).Distinct().ToArray();
-                        running = true;
-                    }
-                }
-            } catch { /* The local service is not running yet. */ }
+            object[] served = await ReadLocalModelTags(CancellationToken.None);
+            bool running = served != null;
+            if (running) models = models.Concat(served).Distinct().ToArray();
             object hardware = localHardware ?? (localHardware = await Task.Run(() => DetectLocalHardware()));
             return J.Obj("runtimeInstalled", File.Exists(LocalOllamaExe), "running", running,
                 "models", models, "modelDetails", details, "modelStorageBytes", J.Get(inventory, "bytes"), "modelWarning", J.Get(inventory, "warning"),
@@ -67,7 +81,6 @@ namespace XM.Native {
                         await localStartGate.WaitAsync(cts.Token);
                         try {
                             if (!File.Exists(LocalOllamaExe)) {
-                                if (J.Bool(await LocalModelStatus(), "running")) throw new Exception("11435 端口已有其他本地服务，请先关闭该服务再部署模型。");
                                 await InstallLocalRuntime(cts.Token);
                             }
                         } finally { localStartGate.Release(); }
@@ -78,7 +91,7 @@ namespace XM.Native {
                     else {
                         await localStartGate.WaitAsync(cts.Token);
                         try {
-                            if (J.Bool(await LocalModelStatus(), "running")) throw new Exception("请先等本地分析完成并停止本地服务，再更新运行环境。");
+                            if (localModelServer != null && !localModelServer.HasExited) throw new Exception("请先等本地分析完成并停止本地服务，再更新运行环境。");
                             await InstallLocalRuntime(cts.Token, action == "upgrade-runtime");
                         } finally { localStartGate.Release(); }
                     }
@@ -167,33 +180,52 @@ namespace XM.Native {
         private async Task StartLocalModelServer(CancellationToken token = default(CancellationToken)) {
             await localStartGate.WaitAsync(token);
             try {
-            if (!File.Exists(LocalOllamaExe)) throw new Exception("请先下载本地运行环境。");
-            if (localModelServer != null && !localModelServer.HasExited && J.Bool(await LocalModelStatus(), "running")) return;
-            Directory.CreateDirectory(LocalModelsPath);
-            var info = new ProcessStartInfo(LocalOllamaExe, "serve") { WorkingDirectory = LocalRuntime, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
-            info.EnvironmentVariables["OLLAMA_MODELS"] = LocalModelsPath;
-            info.EnvironmentVariables["OLLAMA_HOST"] = "127.0.0.1:11435";
-            info.EnvironmentVariables["OLLAMA_NO_CLOUD"] = "1";
-            info.EnvironmentVariables["OLLAMA_NUM_PARALLEL"] = "1";
-            info.EnvironmentVariables["OLLAMA_TMPDIR"] = Path.Combine(LocalModelRoot, "temp");
-            await Task.Run(() => LocalModelNetwork.Configure(info));
-            Directory.CreateDirectory(info.EnvironmentVariables["OLLAMA_TMPDIR"]);
-            object acceleration = ReadLocalAcceleration();
-            LocalAcceleration.Apply(info, acceleration, localHardware ?? (localHardware = await Task.Run(() => DetectLocalHardware())), LocalRuntime);
-            if (J.Bool(await LocalModelStatus(), "running")) throw new Exception("11435 端口已有其他服务，请先关闭该服务。");
-            localModelServer = Process.Start(info);
-            if (localModelServer == null) throw new Exception("无法启动 Ollama 本地服务。");
-            localAccelerationActive = acceleration;
-            localModelServer.OutputDataReceived += (s, e) => { if (e.Data != null) Log("local-model " + LocalModelNetwork.RedactLog(e.Data)); };
-            localModelServer.ErrorDataReceived += (s, e) => { if (e.Data != null) Log("local-model " + LocalModelNetwork.RedactLog(e.Data)); };
-            localModelServer.BeginOutputReadLine(); localModelServer.BeginErrorReadLine();
-            for (int attempt = 0; attempt < 30; attempt++) {
-                if (localModelServer.HasExited) throw new Exception("Ollama 本地服务启动失败，请查看启动日志。");
-                if (J.Bool(await LocalModelStatus(), "running")) return;
-                await Task.Delay(500, token);
+                if (!File.Exists(LocalOllamaExe)) throw new Exception("请先下载本地运行环境。");
+                if (await ReadLocalModelTags(token) != null) return;
+                Directory.CreateDirectory(LocalModelsPath);
+                var info = new ProcessStartInfo(LocalOllamaExe, "serve") { WorkingDirectory = LocalRuntime, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+                info.EnvironmentVariables["OLLAMA_MODELS"] = LocalModelsPath;
+                info.EnvironmentVariables["OLLAMA_NO_CLOUD"] = "1";
+                info.EnvironmentVariables["OLLAMA_NUM_PARALLEL"] = "1";
+                info.EnvironmentVariables["OLLAMA_TMPDIR"] = Path.Combine(LocalModelRoot, "temp");
+                await Task.Run(() => LocalModelNetwork.Configure(info));
+                Directory.CreateDirectory(info.EnvironmentVariables["OLLAMA_TMPDIR"]);
+                object acceleration = ReadLocalAcceleration();
+                LocalAcceleration.Apply(info, acceleration, localHardware ?? (localHardware = await Task.Run(() => DetectLocalHardware())), LocalRuntime);
+                // An already-running child may be slow to answer. Wait on that child before considering a new launch.
+                if (localModelServer != null && !localModelServer.HasExited && await WaitForLocalModelServer(token)) return;
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    ReleaseLocalModelServer();
+                    token.ThrowIfCancellationRequested();
+                    localModelPort = LocalModelPort.Choose(attempt == 0 ? LocalModelPort.Default : 0);
+                    info.EnvironmentVariables["OLLAMA_HOST"] = "127.0.0.1:" + localModelPort;
+                    if (localModelPort != LocalModelPort.Default) Log("local-model using alternate loopback port " + localModelPort);
+                    localModelServer = Process.Start(info);
+                    if (localModelServer == null) throw new Exception("无法启动 Ollama 本地服务。");
+                    try {
+                        localModelServer.OutputDataReceived += (s, e) => { if (e.Data != null) Log("local-model " + LocalModelNetwork.RedactLog(e.Data)); };
+                        localModelServer.ErrorDataReceived += (s, e) => { if (e.Data != null) Log("local-model " + LocalModelNetwork.RedactLog(e.Data)); };
+                        localModelServer.BeginOutputReadLine(); localModelServer.BeginErrorReadLine();
+                        localAccelerationActive = acceleration;
+                        if (await WaitForLocalModelServer(token)) return;
+                    } catch {
+                        ReleaseLocalModelServer();
+                        throw;
+                    }
+                }
+                ReleaseLocalModelServer();
+                throw new Exception("Ollama 本地服务启动失败，请查看启动日志。");
+            } finally { localStartGate.Release(); }
+        }
+        private async Task<bool> WaitForLocalModelServer(CancellationToken token) {
+            var elapsed = Stopwatch.StartNew();
+            while (elapsed.Elapsed < TimeSpan.FromSeconds(45)) {
+                token.ThrowIfCancellationRequested();
+                if (localModelServer == null || localModelServer.HasExited) return false;
+                if (await ReadLocalModelTags(token) != null) return true;
+                await Task.Delay(400, token);
             }
             throw new Exception("Ollama 本地服务启动超时，请查看启动日志。");
-            } finally { localStartGate.Release(); }
         }
         private async Task PullLocalModel(string model, CancellationToken token) {
             long modelBytes = model.EndsWith(":70b") ? 43L * 1024 * 1024 * 1024
@@ -210,7 +242,7 @@ namespace XM.Native {
                 try {
                     using (var request = new HttpRequestMessage(HttpMethod.Post, LocalModelHost + "/api/pull")) {
                         request.Content = new StringContent(J.Encode(J.Obj("name", model, "stream", true)), Encoding.UTF8, "application/json");
-                        using (var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)) {
+                        using (var response = await localModelHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)) {
                             response.EnsureSuccessStatusCode();
                             using (token.Register(() => response.Dispose()))
                             using (var reader = new StreamReader(await response.Content.ReadAsStreamAsync())) {
@@ -247,24 +279,24 @@ namespace XM.Native {
                 if (LocalInferenceActive) throw new Exception("本地模型正在分析，请等待分析完成再停止服务。");
                 lock (localInferenceSync) if (localModelMutating) throw new Exception("模型管理操作正在进行，请完成后再停止服务。");
                 if (localModelCancel != null) throw new Exception("请先取消当前模型下载，再停止本地服务。");
-                if (localModelServer == null) {
-                    if (J.Bool(await LocalModelStatus(), "running")) throw new Exception("本地服务不是由剪辑台启动，请在启动它的程序中停止。");
-                    return;
-                }
+                ReleaseLocalModelServer();
+            } finally { localStartGate.Release(); }
+        }
+        private void ReleaseLocalModelServer() {
+            if (localModelServer != null) {
                 if (!localModelServer.HasExited) {
                     localModelServer.Kill();
                     if (!localModelServer.WaitForExit(5000)) throw new Exception("本地服务未能在 5 秒内停止。");
                 }
                 localModelServer.Dispose();
                 localModelServer = null;
-                localAccelerationActive = null;
-            } finally { localStartGate.Release(); }
+            }
+            localModelPort = LocalModelPort.Default;
+            localAccelerationActive = null;
         }
         private void StopLocalModels() {
             if (localModelCancel != null) localModelCancel.Cancel();
-            try { if (localModelServer != null && !localModelServer.HasExited) localModelServer.Kill(); } catch { }
-            if (localModelServer != null) localModelServer.Dispose();
-            localModelServer = null;
+            try { ReleaseLocalModelServer(); } catch (Exception error) { Log("local-model shutdown: " + error.Message); }
         }
     }
 }

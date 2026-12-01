@@ -194,7 +194,7 @@ const { WebAIStudio } = await import('data:text/javascript;base64,' + Buffer.fro
 const nodes = tree => !tree || typeof tree !== 'object' ? [] : [tree, ...(tree.children || []).flat(Infinity).flatMap(nodes)];
 const textOf = tree => typeof tree === 'string' ? tree : (tree?.children || []).flat(Infinity).map(textOf).join('');
 const button = (tree, label) => nodes(tree).find(node => node.type === 'button' && textOf(node) === label);
-const render = (active = true) => { cursor = 0; effects = []; return WebAIStudio({ active, onNavigate: () => {} }); };
+const render = (active = true, onNavigate = () => {}) => { cursor = 0; effects = []; return WebAIStudio({ active, onNavigate }); };
 test('web UI selects and remembers provider, only copies on click, and reports copy failure', async () => {
   const copies = []; globalThis.blackObsidian = { layoutWebAI: async () => {}, webAIAction: async () => {}, copyWebAITask: async (...args) => { copies.push(args); } };
   slots = []; let tree = render(); assert.equal(copies.length, 0);
@@ -248,15 +248,19 @@ test('an older initial snapshot cannot close a newly started analysis overlay', 
   };
   let cleanup;
   try {
-    slots = []; render(false); cleanup = effects[1]();
+    const navigation = [];
+    slots = []; render(false, page => navigation.push(page)); cleanup = effects[1]();
     const task = { id: 'request-123', token: 'step-one', provider: 'doubao', stage: '分析剧本', message: '请登录' };
     receive(task); finish(null); await Promise.resolve();
-    let tree = render(false);
+    assert.deepEqual(navigation, ['webai']);
+    assert.equal(render(false).props.hidden, true);
+    let tree = render(true);
     assert.equal(tree.props.hidden, false); assert.match(textOf(tree), /豆包 · 分析剧本/);
     nodes(tree).find(node => node.props['aria-label'] === '网页分析结果').props.onChange({ target: { value: 'my in-progress JSON' } });
-    receive({ ...task, message: '继续等待' }); tree = render(false);
+    receive({ ...task, message: '继续等待' }); tree = render(true);
     assert.equal(nodes(tree).find(node => node.props['aria-label'] === '网页分析结果').props.value, 'my in-progress JSON');
-    receive(null); assert.equal(render(false).props.hidden, true);
+    assert.deepEqual(navigation, ['webai']);
+    receive(null); assert.doesNotMatch(textOf(render(true)), /豆包 · 分析剧本/);
   } finally {
     cleanup?.(); assert.equal(removed, true); assert.equal(listeners.size, 0);
     if (originalWindow === undefined) delete globalThis.window; else globalThis.window = originalWindow;
@@ -274,9 +278,11 @@ test('a draft scan opens the shared page overlay with F10 cancellation and manua
   };
   let cleanup;
   try {
-    slots = []; render(false); cleanup = effects[1]();
+    const navigation = [];
+    slots = []; render(false, page => navigation.push(page)); cleanup = effects[1]();
     receive({ id: 'scan-task', token: 'image-one', provider: 'deepseek', kind: 'draft-scan', stage: '草稿截图识别', message: '提示词已完整填入' });
-    const tree = render(false);
+    assert.deepEqual(navigation, ['webai']);
+    const tree = render(true);
     assert.equal(tree.props.hidden, false); assert.match(textOf(tree), /DeepSeek · 草稿截图识别/);
     assert.ok(nodes(tree).some(node => node.props['aria-label'] === 'DeepSeek 网页显示区域'));
     assert.equal(button(tree, '豆包').props.disabled, true);

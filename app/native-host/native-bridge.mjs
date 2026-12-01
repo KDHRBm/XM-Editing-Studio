@@ -113,7 +113,7 @@ on('bos:native-ai', async input => {
 });
 async function jianyingAction(action, args = {}, selectedConnection) {
   if (action === 'stop') cancelJianying();
-  if (action === 'scan' || action === 'preview' && args.ai) {
+  if (action === 'scan' && args.localScan !== true || action === 'preview' && args.ai) {
     const connection = selectedConnection || jyConnection, web = isDeepSeekScan(connection);
     if (web && action !== 'scan') throw new Error('DeepSeek 网页仅用于草稿扫描。');
     if (!web) buildJianyingAIRequest(connection, { prompt: 'validate' });
@@ -179,6 +179,9 @@ window.blackObsidian = Object.freeze({
   getWatermarkBrowsers:()=>invoke('watermark-browsers'),
   openWatermarkBrowser:input=>invoke('watermark-browser-open',{browser:input.browser,count:input.files.length,hasWatermark:!!input.watermark,settings:input.settings},60000,[...input.files,...(input.watermark?[input.watermark]:[])]),
   addWatermarkVideos: files => invoke('watermark-drop', {}, 60000, files),
+  chooseVideoRepairFiles: () => invoke('video-repair-files'),
+  videoRepair: (action, input) => invoke('video-repair', { action, input }, 12 * 60 * 60 * 1000),
+  onVideoRepair: fn => on('bos:video-repair-state', fn),
   chooseWatermarkImage: () => wm('choose-image'), chooseWatermarkOutputDir: () => wm('choose-output-dir'), updateWatermarkSettings: value => wm('update-settings', value),
   removeWatermarkJob: id => wm('remove-job', id), clearWatermarkJobs: mode => wm('clear-jobs', mode), retryWatermarkJobs: () => wm('retry-failed'), startWatermarkBatch: () => wm('start'), cancelWatermarkBatch: () => wm('cancel'), openWatermarkJob: id => wm('open-job', id), onWatermarkState: fn => on('bos:watermark-state', fn),
   prepareMusicDrag: value => invoke('prepare-music-drag', value), startMusicDrag: token => { void invoke('start-music-drag', { token }).catch(error => emit('bos:music-drag-error', error.message)); }, onMusicDragError: fn => on('bos:music-drag-error', fn),

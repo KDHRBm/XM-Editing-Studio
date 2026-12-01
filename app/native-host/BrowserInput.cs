@@ -51,10 +51,25 @@ namespace XM.Native {
         [DllImport("user32.dll")] private static extern bool IsChild(IntPtr parent, IntPtr child);
         [DllImport("user32.dll")] private static extern IntPtr GetCapture();
         [DllImport("user32.dll")] private static extern bool ReleaseCapture();
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr handle, out uint processId);
+        [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint source, uint target, bool attach);
         [DllImport("user32.dll")] private static extern IntPtr SetCursor(IntPtr cursor);
         [DllImport("user32.dll")] private static extern IntPtr GetCursor();
         private static bool Owns(Control control, IntPtr handle) {
             return handle != IntPtr.Zero && !control.IsDisposed && control.IsHandleCreated && (handle == control.Handle || IsChild(control.Handle, handle));
+        }
+        internal static void PrepareNativeDrag(Control page) {
+            // Chromium's child window can own capture on a different UI thread.
+            // Only release capture under this WebView, never another application's.
+            IntPtr window = WindowFromPoint(Cursor.Position);
+            if (!Owns(page, window)) return;
+            uint processId, target = GetWindowThreadProcessId(window, out processId), current = GetCurrentThreadId();
+            if (target == 0) return;
+            if (target == current) { if (Owns(page, GetCapture())) ReleaseCapture(); return; }
+            if (!AttachThreadInput(current, target, true)) return;
+            try { if (Owns(page, GetCapture())) ReleaseCapture(); }
+            finally { AttachThreadInput(current, target, false); }
         }
         internal static void Hide(Control page, Control main) {
             if (page.IsDisposed || !page.Visible) return;

@@ -82,7 +82,7 @@ export function createScanProgress({ Window, screen, ipcMain, Notification, appD
       visible();
       if (terminal(state) && !wasTerminal && (state.stage !== 'cancelled' || ['export', 'recording'].includes(state.operation)) && Notification.isSupported()) {
         try {
-          const title = state.operation === 'recording' ? ({ complete: '坐标录制完成', error: '录制失败', cancelled: '录制已结束' })[state.stage] : state.operation === 'export' ? state.stage === 'complete' ? state.mode === 'return_home' ? '导出任务已提交' : '导出完成' : state.stage === 'cancelled' ? '导出运行已结束' : '导出已停止' : state.stage === 'complete' ? '扫描完成' : '扫描失败';
+          const title = state.operation === 'recording' ? ({ complete: '坐标录制完成', error: '录制失败', cancelled: '录制已结束' })[state.stage] : state.operation === 'export' ? state.stage === 'complete' ? state.mode === 'dual_wait_close' ? '两版导出均已完成' : state.mode === 'dual_subtitle' ? '两版任务已提交' : state.mode === 'return_home' ? '导出任务已提交' : '导出完成' : state.stage === 'cancelled' ? '导出运行已结束' : '导出已停止' : state.stage === 'complete' ? '扫描完成' : '扫描失败';
           notification = new Notification({ title: `XM剪辑台 · ${title}`, body: ['export', 'recording'].includes(state.operation) ? state.message : state.stage === 'complete' ? `${state.message}。点击查看结果。` : '请查看右下角进度卡，返回工作台后重试。', silent: false });
           notification.on('click', restoreMain); notification.show();
         } catch { /* The persistent card remains available if Windows notifications are disabled. */ }

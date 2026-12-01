@@ -87,6 +87,22 @@ internal static class NativeWin32
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowCallback callback, IntPtr unused);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
 
+    internal static bool IsLiveProcess(Process process)
+    {
+        try { process.Refresh(); return !process.HasExited && process.Threads.Count > 0; }
+        catch (InvalidOperationException) { return false; }
+        // Access denied is not evidence that it is safe to edit a draft.
+        catch (System.ComponentModel.Win32Exception) { return true; }
+        catch (NotSupportedException) { return true; }
+    }
+
+    internal static long WindowScore(int width, int height, bool minimized, bool foreground)
+    {
+        if (minimized) return 0;
+        if (width < 300 || height < 200) return -1;
+        return 1000000000L + (long)width * height + (foreground && width >= 600 && height >= 400 ? 100000L : 0L);
+    }
+
     // Qt/CEF processes do not always expose Process.MainWindowHandle.
     // Discover visible top-level windows without changing foreground focus.
     public static IntPtr FindJianyingWindow()
@@ -98,7 +114,7 @@ internal static class NativeWin32
     {
         var ids = new HashSet<uint>();
         foreach (var process in Process.GetProcessesByName("JianyingPro"))
-            using (process) { try { ids.Add((uint)process.Id); } catch (InvalidOperationException) { } }
+            using (process) { try { if (IsLiveProcess(process)) ids.Add((uint)process.Id); } catch (InvalidOperationException) { } }
         IntPtr best = IntPtr.Zero, foreground = GetForegroundWindow(); long bestScore = -1;
         if (ids.Count == 0) return best;
         EnumWindows((window, unused) => {
@@ -106,10 +122,8 @@ internal static class NativeWin32
             if (!ids.Contains(pid) || window == excludedHome || window == excludedForeground ||
                 !IsWindowVisible(window) || !GetWindowRect(window, out rect)) return true;
             int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
-            if (width < 300 || height < 200) return true;
-            long score = (long)width * height;
-            if (!IsIconic(window)) score += 1000000000L;
-            if (window == foreground) score += 2000000000L;
+            long score = WindowScore(width, height, IsIconic(window), window == foreground);
+            if (score < 0) return true;
             if (score > bestScore) { best = window; bestScore = score; }
             return true;
         }, IntPtr.Zero);
@@ -202,6 +216,7 @@ internal static class NativeWin32
         Thread.Sleep(25);
         keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
     }
+
 }
 
 internal sealed class AiRequestSlot
@@ -241,9 +256,22 @@ internal sealed partial class JianYingEngine
     private string _recordingTemplatePath = null;
 
     private string _exportMode = "return_home";
+    private int _exportRetryCount = 2;
+    private readonly Dictionary<string, string> _modeTemplates = new Dictionary<string, string>();
     private readonly Dictionary<string, double> _stepWaitsReturnHome = DefaultStepWaits();
     private readonly Dictionary<string, double> _stepWaitsWaitClose = DefaultStepWaits();
-    private Dictionary<string, double> ActiveStepWaits { get { return _exportMode == "wait_close" ? _stepWaitsWaitClose : _stepWaitsReturnHome; } }
+    private readonly Dictionary<string, double> _stepWaitsDualSubtitle = DefaultStepWaits();
+    private readonly Dictionary<string, double> _stepWaitsDualWaitClose = DefaultStepWaits();
+    private Dictionary<string, double> WaitProfile(string mode) { return mode == "dual_wait_close" ? _stepWaitsDualWaitClose : mode == "dual_subtitle" ? _stepWaitsDualSubtitle : mode == "wait_close" ? _stepWaitsWaitClose : _stepWaitsReturnHome; }
+    private Dictionary<string, double> ActiveStepWaits { get { return WaitProfile(_exportMode); } }
+    private static bool IsDualMode(string mode) { return mode == "dual_subtitle" || mode == "dual_wait_close"; }
+    private static bool IsExportMode(string mode) { return mode == "return_home" || mode == "wait_close" || IsDualMode(mode); }
+    private static string ExportModeName(string mode) { return mode == "dual_wait_close" ? "成片＋无字幕两版导出 · 等待完成" : mode == "dual_subtitle" ? "成片＋无字幕两版导出 · 收起至首页" : mode == "wait_close" ? "等待完成" : "收起至首页"; }
+    private static string[] RecordingSteps(string mode) {
+        return mode == "dual_wait_close" ? new[] { "export", "confirm", "close_btn", "hide_subtitles", "export_clean", "confirm_clean", "clean_close_btn", "draft_close" } :
+            mode == "dual_subtitle" ? new[] { "export", "confirm", "close_btn", "hide_subtitles", "export_clean", "confirm_clean", "popup_close" } :
+            mode == "wait_close" ? new[] { "export", "confirm", "close_btn", "draft_close" } : new[] { "export", "confirm", "popup_close" };
+    }
     private static Dictionary<string, double> DefaultStepWaits() { return new Dictionary<string, double>
     {
         { "open_draft", 8.0 },
@@ -251,17 +279,14 @@ internal sealed partial class JianYingEngine
         { "confirm", 1.0 },
         { "popup_close", 1.5 },
         { "close_btn", 2.0 },
-        { "draft_close", 1.5 }
+        { "draft_close", 1.5 },
+        { "hide_subtitles", 1.5 },
+        { "export_clean", 3.0 },
+        { "confirm_clean", 1.0 },
+        { "clean_close_btn", 2.0 }
     }; }
 
-    private Dictionary<string, int[]> _coords = new Dictionary<string, int[]>
-    {
-        { "export", null },
-        { "confirm", null },
-        { "popup_close", null },
-        { "close_btn", null },
-        { "draft_close", null }
-    };
+    private Dictionary<string, int[]> _coords = NormalizeCoordinates(null);
     private int[] _closeColor = null;
     private string _activeTemplateName = null;
     private string _activeTemplatePath = "";
@@ -289,15 +314,11 @@ internal sealed partial class JianYingEngine
         LoadConfig();
         if (!string.IsNullOrEmpty(_activeTemplatePath) && File.Exists(_activeTemplatePath))
         {
-            LoadCoordinateTemplate(_activeTemplatePath);
+            if (!LoadCoordinateTemplate(_activeTemplatePath)) SelectModeTemplate(_exportMode);
         }
         else
         {
-            var records = GetCoordinateTemplateRecords();
-            if (records.Count > 0)
-            {
-                LoadCoordinateTemplate((string)records[0]["path"]);
-            }
+            SelectModeTemplate(_exportMode);
         }
         RefreshGuideBadge();
         SaveConfig();
@@ -371,7 +392,12 @@ internal sealed partial class JianYingEngine
             var data = _json.Deserialize<Dictionary<string, object>>(File.ReadAllText(_cfgFile, Encoding.UTF8));
             if (data == null) return;
             string mode = data.ContainsKey("export_mode") ? Convert.ToString(data["export_mode"]) : "";
-            _exportMode = (mode == "return_home" || mode == "wait_close") ? mode : "return_home";
+            _exportMode = IsExportMode(mode) ? mode : "return_home";
+            int retries;
+            if (data.ContainsKey("export_retry_count") && int.TryParse(Convert.ToString(data["export_retry_count"]), out retries) && retries >= 0 && retries <= 5) _exportRetryCount = retries;
+            var remembered = data.ContainsKey("mode_templates") ? data["mode_templates"] as IDictionary : null;
+            foreach (string key in new[] { "return_home", "wait_close", "dual_subtitle", "dual_wait_close" })
+                if (remembered != null && remembered.Contains(key)) _modeTemplates[key] = Path.GetFileName(Convert.ToString(remembered[key]));
 
             // Migrate the legacy shared profile to both modes, then apply each
             // saved mode separately. Partial configs never erase the other mode.
@@ -379,6 +405,10 @@ internal sealed partial class JianYingEngine
             LoadWaits(_stepWaitsReturnHome, legacy); LoadWaits(_stepWaitsWaitClose, legacy);
             LoadWaits(_stepWaitsReturnHome, data.ContainsKey("step_waits_return_home") ? data["step_waits_return_home"] as IDictionary : null);
             LoadWaits(_stepWaitsWaitClose, data.ContainsKey("step_waits_wait_close") ? data["step_waits_wait_close"] as IDictionary : null);
+            LoadWaits(_stepWaitsDualSubtitle, _stepWaitsWaitClose);
+            LoadWaits(_stepWaitsDualSubtitle, data.ContainsKey("step_waits_dual_subtitle") ? data["step_waits_dual_subtitle"] as IDictionary : null);
+            LoadWaits(_stepWaitsDualWaitClose, _stepWaitsDualSubtitle);
+            LoadWaits(_stepWaitsDualWaitClose, data.ContainsKey("step_waits_dual_wait_close") ? data["step_waits_dual_wait_close"] as IDictionary : null);
             string tpl = data.ContainsKey("template") ? Path.GetFileName(Convert.ToString(data["template"])) : "";
             _activeTemplatePath = !string.IsNullOrEmpty(tpl) ? Path.Combine(_dataDir, tpl) : "";
             _draftDir = data.ContainsKey("draft_dir") ? Convert.ToString(data["draft_dir"]) ?? "" : "";
@@ -407,9 +437,13 @@ internal sealed partial class JianYingEngine
             var payload = new Dictionary<string, object>
             {
                 { "export_mode", _exportMode },
+                { "export_retry_count", _exportRetryCount },
+                { "mode_templates", _modeTemplates },
                 { "step_waits", ActiveStepWaits },
                 { "step_waits_return_home", _stepWaitsReturnHome },
                 { "step_waits_wait_close", _stepWaitsWaitClose },
+                { "step_waits_dual_subtitle", _stepWaitsDualSubtitle },
+                { "step_waits_dual_wait_close", _stepWaitsDualWaitClose },
                 { "template", !string.IsNullOrEmpty(_activeTemplatePath) ? Path.GetFileName(_activeTemplatePath) : "" },
                 { "draft_dir", _draftDir ?? "" },
                 { "subtitle_output", _subtitleOutput ?? "" }
@@ -434,6 +468,7 @@ internal sealed partial class JianYingEngine
             {
                 string name = Path.GetFileName(file);
                 if (string.Equals(name, "settings.json", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "draft_grid_coords.json", StringComparison.OrdinalIgnoreCase) ||
                     name.StartsWith("rename-", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
@@ -459,6 +494,7 @@ internal sealed partial class JianYingEngine
             {
                 { "id", Path.GetFileName(path) },
                 { "name", tName },
+                { "mode", CoordinateTemplateMode(data) },
                 { "path", Path.GetFullPath(path) },
                 { "data", data }
             };
@@ -469,7 +505,12 @@ internal sealed partial class JianYingEngine
         }
     }
 
-    private Dictionary<string, int[]> NormalizeCoordinates(object rawCoords)
+    private static bool HasLegacyDualCoordinates(IDictionary coords)
+    {
+        return coords != null && coords["export_name"] is IList && ((IList)coords["export_name"]).Count == 2;
+    }
+
+    private static Dictionary<string, int[]> NormalizeCoordinates(object rawCoords)
     {
         var result = new Dictionary<string, int[]>
         {
@@ -477,7 +518,11 @@ internal sealed partial class JianYingEngine
             { "confirm", null },
             { "popup_close", null },
             { "close_btn", null },
-            { "draft_close", null }
+            { "draft_close", null },
+            { "hide_subtitles", null },
+            { "export_clean", null },
+            { "confirm_clean", null },
+            { "clean_close_btn", null }
         };
         var dict = rawCoords as IDictionary;
         if (dict == null) return result;
@@ -490,7 +535,38 @@ internal sealed partial class JianYingEngine
                 result[key] = new int[] { Convert.ToInt32(arr[0]), Convert.ToInt32(arr[1]) };
             }
         }
+        // Earlier six-point templates reused the first export dialog's coordinates.
+        // Keep them usable, but never load or click the removed name input.
+        if (HasLegacyDualCoordinates(dict)) {
+            if (result["export_clean"] == null && result["export"] != null) result["export_clean"] = (int[])result["export"].Clone();
+            if (result["confirm_clean"] == null && result["confirm"] != null) result["confirm_clean"] = (int[])result["confirm"].Clone();
+        }
         return result;
+    }
+
+    private static string CoordinateTemplateMode(IDictionary data)
+    {
+        var coords = data["coords"] as IDictionary;
+        Func<string, bool> has = key => coords != null && coords[key] is IList && ((IList)coords[key]).Count == 2;
+        bool shared = has("export") && has("confirm");
+        bool home = shared && has("popup_close"), close = shared && has("close_btn") && has("draft_close");
+        string declared = Convert.ToString(data["export_mode"]);
+        bool dual = shared && has("close_btn") && has("hide_subtitles") && (has("export_clean") && has("confirm_clean") || declared == "dual_subtitle" && HasLegacyDualCoordinates(coords));
+        if (declared == "dual_subtitle") return dual && home ? declared : "";
+        if (declared == "dual_wait_close") return dual && has("clean_close_btn") && has("draft_close") ? declared : "";
+        if (declared == "return_home" && home || declared == "wait_close" && close) return declared;
+        return home && close ? "both" : home ? "return_home" : close ? "wait_close" : "";
+    }
+
+    private void SelectModeTemplate(string mode)
+    {
+        string remembered; _modeTemplates.TryGetValue(mode, out remembered);
+        var records = GetCoordinateTemplateRecords().Where(r => Convert.ToString(r["mode"]) == mode || !IsDualMode(mode) && Convert.ToString(r["mode"]) == "both")
+            .OrderByDescending(r => Convert.ToString(r["id"]) == remembered);
+        foreach (var record in records)
+            if (LoadCoordinateTemplate(Convert.ToString(record["path"]))) { _exportMode = mode; return; }
+        _activeTemplatePath = ""; _activeTemplateName = null; _resolutionMismatch = false;
+        _coords = NormalizeCoordinates(null); LoadAutomationTemplate(new Dictionary<string, object>());
     }
 
     private bool LoadCoordinateTemplate(string path)
@@ -500,19 +576,23 @@ internal sealed partial class JianYingEngine
         try
         {
             var data = (Dictionary<string, object>)rec["data"];
-            _coords = NormalizeCoordinates(data["coords"]);
-            LoadAutomationTemplate(data);
-            _closeColor = null;
             var resList = data["screen_resolution"] as IList;
             if (resList == null || resList.Count != 2) return false;
-            _templateResolution = new int[] { Convert.ToInt32(resList[0]), Convert.ToInt32(resList[1]) };
+            var resolution = new int[] { Convert.ToInt32(resList[0]), Convert.ToInt32(resList[1]) };
+            var coordinates = NormalizeCoordinates(data["coords"]);
+            var color = (int[])null;
             if (data.ContainsKey("color") && data["color"] is IList)
             {
                 var c = (IList)data["color"];
-                if (c.Count == 3) _closeColor = new int[] { Convert.ToInt32(c[0]), Convert.ToInt32(c[1]), Convert.ToInt32(c[2]) };
+                if (c.Count == 3) color = new int[] { Convert.ToInt32(c[0]), Convert.ToInt32(c[1]), Convert.ToInt32(c[2]) };
             }
+            _coords = coordinates; _templateResolution = resolution; _closeColor = color;
+            LoadAutomationTemplate(data);
+            string mode = CoordinateTemplateMode(data);
+            if (IsExportMode(mode)) _exportMode = mode;
             _activeTemplateName = Convert.ToString(rec["name"]);
             _activeTemplatePath = Convert.ToString(rec["path"]);
+            _modeTemplates[_exportMode] = Path.GetFileName(path);
             int[] sysRes = GetScreenResolution();
             _resolutionMismatch = (_templateResolution[0] != sysRes[0] || _templateResolution[1] != sysRes[1]);
             RefreshGuideBadge();
@@ -538,6 +618,7 @@ internal sealed partial class JianYingEngine
             var payload = new Dictionary<string, object>
             {
                 { "template_version", 1 },
+                { "export_mode", _exportMode },
                 { "template_name", templateName },
                 { "screen_resolution", sysRes },
                 { "coords", _coords },
@@ -549,6 +630,7 @@ internal sealed partial class JianYingEngine
             AtomicWriteJson(templatePath, payload);
             _activeTemplateName = templateName;
             _activeTemplatePath = Path.GetFullPath(templatePath);
+            _modeTemplates[_exportMode] = Path.GetFileName(templatePath);
             _templateResolution = sysRes;
             _resolutionMismatch = false;
             SaveConfig();
@@ -574,9 +656,7 @@ internal sealed partial class JianYingEngine
     private bool ModeCoordsReady(string mode = null)
     {
         string m = mode ?? _exportMode;
-        string[] required = m == "wait_close"
-            ? new[] { "export", "confirm", "close_btn", "draft_close" }
-            : new[] { "export", "confirm", "popup_close" };
+        string[] required = RecordingSteps(m);
         int[] sysRes = GetScreenResolution();
         foreach (string key in required)
         {
@@ -597,6 +677,10 @@ internal sealed partial class JianYingEngine
         {
             _guide = "⚠ 当前屏幕分辨率与坐标模板不一致，请重新录制坐标";
         }
+        else if (ModeCoordsReady() && IsDualMode(_exportMode) && !_buttonImages.ContainsKey(SubtitleEyeClosed))
+        {
+            _guide = "旧双版模板缺少闭眼样本，请重新录制一次";
+        }
         else if (ModeCoordsReady())
         {
             _guide = "✓ 已载入坐标模板：" + (_activeTemplateName ?? Path.GetFileNameWithoutExtension(_activeTemplatePath));
@@ -612,7 +696,7 @@ internal sealed partial class JianYingEngine
         lock (_lock)
         {
             var templates = GetCoordinateTemplateRecords()
-                .Select(r => new Dictionary<string, object> { { "id", r["id"] }, { "name", r["name"] } })
+                .Select(r => new Dictionary<string, object> { { "id", r["id"] }, { "name", r["name"] }, { "mode", r["mode"] } })
                 .ToList();
             string tplId = !string.IsNullOrEmpty(_activeTemplatePath) && File.Exists(_activeTemplatePath)
                 ? Path.GetFileName(_activeTemplatePath)
@@ -632,9 +716,12 @@ internal sealed partial class JianYingEngine
                 { "recordingError", _recordingError },
                 { "recordingProgress", _recordingProgress == null ? null : new Dictionary<string, object>(_recordingProgress) },
                 { "scanProgress", _scanProgress == null ? null : new Dictionary<string, object>(_scanProgress) },
+                { "localScanCached", File.Exists(LocalDraftGridFile) },
                 { "exportProgress", _exportProgress == null ? null : new Dictionary<string, object>(_exportProgress) },
                 { "exporting", _exportActive },
                 { "mode", _exportMode },
+                { "retryCount", _exportRetryCount },
+                { "retryIndex", CanResumeExport() ? _failedExport.Index : -1 },
                 { "waits", new Dictionary<string, double>(ActiveStepWaits) },
                 { "templates", templates },
                 { "templateId", tplId },
@@ -676,7 +763,22 @@ internal sealed partial class JianYingEngine
 
     private void AdvanceRecording()
     {
-        if (_exportMode == "return_home")
+        if (IsDualMode(_exportMode))
+        {
+            int total = RecordingSteps(_exportMode).Length;
+            if (_recState == "export") { _recState = "confirm"; _guide = "2/" + total + " 点导出呼出弹窗 → 鼠标在【确认导出】上 → F8"; }
+            else if (_recState == "confirm") { _recState = "close_btn"; _guide = "3/" + total + " 点击确认导出并等待完成，鼠标放在【关闭导出界面】上 → F8"; }
+            else if (_recState == "close_btn") { _recState = "hide_subtitles"; _guide = "4/" + total + " 关闭导出界面，保持字幕可见 → 鼠标放在字幕轨道【隐藏】眼睛图标中心 → F8"; }
+            else if (_recState == "hide_subtitles") { _recState = "export_clean"; _guide = "5/" + total + " 点击小眼睛隐藏字幕 → 鼠标放在【导出】上 → F8 核对闭眼"; }
+            else if (_recState == "export_clean") { _recState = "confirm_clean"; _guide = "6/" + total + " 再次点击导出呼出弹窗 → 鼠标在【确认导出】上 → F8"; }
+            else if (_recState == "confirm_clean") {
+                if (_exportMode == "dual_wait_close") { _recState = "clean_close_btn"; _guide = "7/8 确认无字幕版导出并等待完成 → 鼠标放在【关闭导出界面】上 → F8"; }
+                else { _recState = "popup_close"; _guide = "7/7 确认无字幕版导出 → 鼠标放在【收起至首页】上 → F8 保存"; }
+            }
+            else if (_recState == "clean_close_btn") { _recState = "draft_close"; _guide = "8/8 先关闭导出界面 → 鼠标放在【关闭草稿/返回首页】上 → F8 保存"; }
+            else FinishRecording();
+        }
+        else if (_exportMode == "return_home")
         {
             if (_recState == "export")
             {
@@ -859,7 +961,7 @@ internal sealed partial class JianYingEngine
         if (!string.Equals(proc, "jianyingpro.exe", StringComparison.OrdinalIgnoreCase))
         {
             string shown = string.IsNullOrEmpty(proc) ? "未知程序" : proc;
-            throw new InvalidOperationException("为防止误点，自动化已停止：当前前台是 " + shown + "，不是 JianyingPro.exe");
+            throw new ExportRetryableException("当前前台是 " + shown + "，请切回剪映；核对前不会点击。");
         }
     }
 
@@ -867,11 +969,13 @@ internal sealed partial class JianYingEngine
     {
         try
         {
-            return Process.GetProcessesByName("JianyingPro").Length > 0;
+            var processes = Process.GetProcessesByName("JianyingPro");
+            try { return processes.Any(NativeWin32.IsLiveProcess); }
+            finally { foreach (var process in processes) process.Dispose(); }
         }
         catch
         {
-            return false;
+            return true;
         }
     }
 
@@ -895,7 +999,7 @@ internal sealed partial class JianYingEngine
         }
     }
 
-    private static string CaptureScreenJpegBase64(Rectangle bounds, out string proofImage)
+    private static string CaptureScreenJpegBase64(Rectangle bounds, out string proofImage, bool localOnly = false)
     {
         using (Bitmap screen = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb))
         {
@@ -910,6 +1014,7 @@ internal sealed partial class JianYingEngine
                 screen.Save(proof, ImageFormat.Png);
                 proofImage = Convert.ToBase64String(proof.ToArray());
             }
+            if (localOnly) return ""; // Local detection never needs a resized/JPEG copy.
             Bitmap target = screen;
             try
             {
@@ -988,9 +1093,10 @@ internal sealed partial class JianYingEngine
         }
     }
 
-    private void RunExportLoop(int startIndex, string mode, int gen)
+    private void RunExportLoop(int startIndex, string mode, int gen, ExportCursor resume = null)
     {
         int? currentIndex = null;
+        ExportCursor cursor = resume;
         try
         {
             Dictionary<string, double> waits;
@@ -998,10 +1104,12 @@ internal sealed partial class JianYingEngine
             Dictionary<string, int[]> coords;
             lock (_lock)
             {
+                _failedExport = null;
                 _exportActive = true;
                 waits = new Dictionary<string, double>(ActiveStepWaits);
                 drafts = _drafts.ToList();
                 coords = new Dictionary<string, int[]>(_coords);
+                if (cursor == null) cursor = new ExportCursor { Index = startIndex, Mode = mode, Template = _activeTemplatePath, Scope = _draftScope, Drafts = drafts };
             }
             int total = drafts.Count;
             int count = total - startIndex;
@@ -1009,7 +1117,7 @@ internal sealed partial class JianYingEngine
             CheckInterrupted(gen);
             ValidateDraftQueue();
             ValidateExportCoordinates(mode);
-            string modeName = mode == "return_home" ? "收起至首页" : "等待完成关闭";
+            string modeName = ExportModeName(mode);
             Log(string.Format("开始导出【{0}】：共 {1} 个", modeName, count));
             InterruptibleWait(0.8, gen);
 
@@ -1023,55 +1131,67 @@ internal sealed partial class JianYingEngine
                 lock (_lock) { _status = string.Format("导出 {0}/{1}", i - startIndex + 1, count); }
                 Log(string.Format("[{0}/{1}] {2}", i + 1, total, d.Item3));
 
-                ExportPhase("第 1 步：等待首页就绪并核对草稿 · " + d.Item3);
-                Point draftPoint = ResolveDraftPoint(d, gen);
-                ExportPhase("第 1 步：打开草稿 · " + d.Item3);
-                SafeClick(draftPoint.X, draftPoint.Y, gen, () => {
-                    if (_homeWindow() != _draftScope.Window || TranslatePoint(new Point(d.Item1, d.Item2), _draftScope.WindowBounds, _homeFrame(_draftScope.Window)) != draftPoint)
-                        throw new InvalidOperationException("剪映首页在点击前发生切换或移动，已停止，请返回首页后继续。");
-                });
-                InterruptibleWait(waits["open_draft"], gen);
-
-                ExportPhase("第 2 步：打开导出窗口");
-                ClickButton("export", coords, gen);
-                InterruptibleWait(waits["export"], gen);
-
-                ExportPhase("第 2 步：确认导出");
-                ClickButton("confirm", coords, gen);
-                InterruptibleWait(waits["confirm"], gen);
-
-                CheckInterrupted(gen);
-                RequireJianyingForeground();
-                NativeWin32.PressEnter();
-
-                ExportPhase(mode == "return_home" ? "第 3 步：等待收起至首页按钮" : "第 3 步：等待导出完成及关闭按钮");
-                Point ready = WaitExportDone(mode, coords, gen);
-                CheckInterrupted(gen);
-
-                if (mode == "return_home")
-                {
-                    ExportPhase("第 3 步：点击收起至首页");
-                    SafeClick(ready.X, ready.Y, gen);
-                    InterruptibleWait(waits["popup_close"], gen);
-                }
-                else
-                {
-                    ExportPhase("第 3 步：关闭导出界面");
-                    SafeClick(ready.X, ready.Y, gen);
-                    InterruptibleWait(waits["close_btn"], gen);
-                    WaitForExportDialogClosed(ready, gen);
-                    ExportPhase("第 4 步：关闭草稿并返回首页");
-                    ClickButton("draft_close", coords, gen);
-                    InterruptibleWait(waits["draft_close"], gen);
-                }
-                UpdateQueueStatus(i, "完成");
+                string[] dualSteps = DualStepsForMode(mode);
+                RunExportSteps(cursor, IsDualMode(mode) ? dualSteps.Length : 7, _exportRetryCount, step => {
+                    if (IsDualMode(mode)) { RunDualExportStep(dualSteps[step], mode, d, coords, waits, gen); return; }
+                    switch (step) {
+                        case 0:
+                            ExportPhase("第 1 步：等待首页就绪并核对草稿 · " + d.Item3);
+                            Point draftPoint = ResolveDraftPoint(d, gen);
+                            ExportPhase("第 1 步：打开草稿 · " + d.Item3);
+                            SafeClick(draftPoint.X, draftPoint.Y, gen, () => {
+                                if (_homeWindow() != _draftScope.Window || TranslateHomePoint(new Point(d.Item1, d.Item2), _homeFrame(_draftScope.Window)) != draftPoint)
+                                    throw new ExportRetryableException("剪映首页在点击前发生切换或移动，请返回首页后继续。");
+                            });
+                            InterruptibleWait(waits["open_draft"], gen); break;
+                        case 1:
+                            ExportPhase("第 2 步：打开导出窗口");
+                            ClickButton("export", coords, gen); InterruptibleWait(waits["export"], gen); break;
+                        case 2:
+                            ExportPhase("第 2 步：确认导出");
+                            ClickButton("confirm", coords, gen); InterruptibleWait(waits["confirm"], gen); break;
+                        case 3:
+                            RequireJianyingForeground(); NativeWin32.PressEnter(); break;
+                        case 4:
+                            ExportPhase(mode == "return_home" ? "第 3 步：等待收起至首页按钮" : "第 3 步：等待导出完成及关闭按钮");
+                            WaitExportDone(mode, coords, gen); break;
+                        case 5:
+                            ExportPhase(mode == "return_home" ? "第 3 步：点击收起至首页" : "第 3 步：关闭导出界面");
+                            if (IsOriginalDraftHome(d, gen)) break;
+                            if (mode == "wait_close" && IsRecordedEditorVisible(coords, gen)) break;
+                            ClickButton(mode == "return_home" ? "popup_close" : "close_btn", coords, gen);
+                            InterruptibleWait(waits[mode == "return_home" ? "popup_close" : "close_btn"], gen);
+                            break;
+                        case 6:
+                            ExportPhase(mode == "return_home" ? "第 3 步：核对已返回原草稿首页" : "第 4 步：关闭草稿并返回首页");
+                            if (IsOriginalDraftHome(d, gen)) break;
+                            if (mode == "wait_close") {
+                                ClickButton("draft_close", coords, gen);
+                                InterruptibleWait(waits["draft_close"], gen);
+                            } else {
+                                ClickButton("popup_close", coords, gen);
+                                InterruptibleWait(waits["popup_close"], gen);
+                            }
+                            WaitForReturnedHome(d, gen, 30, .5);
+                            break;
+                    }
+                }, (attempt, error) => {
+                    UpdateQueueStatus(i, "重试 " + attempt + "/" + _exportRetryCount);
+                    string phase = IsDualMode(mode) ? "双版导出第 " + (cursor.Step + 1) + "/" + dualSteps.Length + " 阶段" :
+                        "第 " + (cursor.Step == 0 ? "1" : cursor.Step <= 3 ? "2" : cursor.Step == 6 && mode == "wait_close" ? "4" : "3") + " 步";
+                    ExportPhase(phase + "失败，2 秒后重试 " + attempt + "/" + _exportRetryCount + "：" + error.Message);
+                    InterruptibleWait(2, gen);
+                }, () => CheckInterrupted(gen));
+                UpdateQueueStatus(i, mode == "dual_subtitle" ? "成片完成 / 无字幕已提交" : mode == "dual_wait_close" ? "两版均已完成" : "完成");
                 ExportStep(i - startIndex + 1, d.Item3, true);
+                cursor.Index = i + 1; cursor.Step = 0;
                 currentIndex = null;
             }
             FinishExportProgress(mode, null);
         }
         catch (Exception ex)
         {
+            lock (_lock) { _failedExport = currentIndex.HasValue && ex is ExportRetryableException ? cursor : null; }
             if (currentIndex.HasValue) UpdateQueueStatus(currentIndex.Value, ex is OperationCanceledException ? "已中断" : "失败");
             FinishExportProgress(mode, ex);
         }
@@ -1084,7 +1204,7 @@ internal sealed partial class JianYingEngine
         int streak = 0;
         Point? previous = null;
         Point? avoided = null;
-        string step = mode == "return_home" ? "popup_close" : "close_btn";
+        string step = mode == "return_home" ? "popup_close" : mode == "dual_wait_close" ? "clean_close_btn" : "close_btn";
         while (sw.Elapsed.TotalSeconds < 1800)
         {
             CheckInterrupted(gen);
@@ -1114,7 +1234,7 @@ internal sealed partial class JianYingEngine
             else { streak = 0; previous = null; }
             InterruptibleWait(0.5, gen);
         }
-        throw new TimeoutException("等待导出完成超时（30 分钟）");
+        throw new ExportRetryableException("等待导出完成超时（30 分钟）；重试只继续检查当前渲染，不会重新提交导出。");
     }
 
     private void SafeClick(int x, int y, int gen, Action validateTarget = null)
@@ -1125,7 +1245,7 @@ internal sealed partial class JianYingEngine
             CheckInterrupted(gen); RequireJianyingForeground();
             if (validateTarget != null) validateTarget();
             if (!NativeWin32.IsJianyingWindow(NativeWin32.WindowFromPoint(new NativeWin32.POINT { X = x, Y = y })))
-                throw new InvalidOperationException("目标位置不属于剪映，已停止点击。请移开遮挡窗口并重新扫描或录制。");
+                throw new ExportRetryableException("目标位置不属于剪映，请移开遮挡窗口；核对前不会点击。");
         });
     }
 
@@ -1149,16 +1269,70 @@ internal sealed partial class JianYingEngine
         return true;
     }
 
+    // Sub-episode token handling adapted from Kirota233/LazyCut v1.8.7.
+    private static string ExtractEpisodeToken(string stem)
+    {
+        string cleaned = Regex.Replace(stem ?? "", @"\(\d+\)\s*$", "").Trim();
+        Match m1 = Regex.Match(cleaned, @"第\s*0*(\d+)\s*(?:-\s*0*(\d+)\s*集|集\s*-\s*0*(\d+)|集)");
+        if (m1.Success)
+        {
+            string mainEp = m1.Groups[1].Value;
+            string subEp = m1.Groups[2].Success ? m1.Groups[2].Value : (m1.Groups[3].Success ? m1.Groups[3].Value : "");
+            return string.IsNullOrEmpty(subEp) ? mainEp : (mainEp + "-" + subEp);
+        }
+        Match m2 = Regex.Match(cleaned, @"(?<![\d-])0*(\d+)\s*(?:-\s*0*(\d+)\s*集|集\s*-\s*0*(\d+)|集)");
+        if (m2.Success)
+        {
+            string mainEp = m2.Groups[1].Value;
+            string subEp = m2.Groups[2].Success ? m2.Groups[2].Value : (m2.Groups[3].Success ? m2.Groups[3].Value : "");
+            return string.IsNullOrEmpty(subEp) ? mainEp : (mainEp + "-" + subEp);
+        }
+        MatchCollection all = Regex.Matches(cleaned, @"\d+(?:-\d+)?");
+        if (all.Count > 0)
+        {
+            string token = all[all.Count - 1].Value;
+            int dashIdx = token.IndexOf('-');
+            if (dashIdx > 0)
+            {
+                string left = token.Substring(0, dashIdx).TrimStart('0');
+                string right = token.Substring(dashIdx + 1).TrimStart('0');
+                if (string.IsNullOrEmpty(left)) left = "0";
+                if (string.IsNullOrEmpty(right)) right = "0";
+                return left + "-" + right;
+            }
+            string num = token.TrimStart('0');
+            return string.IsNullOrEmpty(num) ? "0" : num;
+        }
+        return null;
+    }
+
     private static int? ExtractEpisodeNumber(string stem)
     {
-        string cleaned = Regex.Replace(stem, @"\(\d+\)\s*$", "").Trim();
-        Match m1 = Regex.Match(cleaned, @"第\s*(\d+)\s*集");
-        if (m1.Success) return int.Parse(m1.Groups[1].Value, CultureInfo.InvariantCulture);
-        Match m2 = Regex.Match(cleaned, @"(\d+)\s*集");
-        if (m2.Success) return int.Parse(m2.Groups[1].Value, CultureInfo.InvariantCulture);
-        MatchCollection all = Regex.Matches(cleaned, @"\d+");
-        if (all.Count > 0) return int.Parse(all[all.Count - 1].Value, CultureInfo.InvariantCulture);
-        return null;
+        string token = ExtractEpisodeToken(stem);
+        if (string.IsNullOrEmpty(token)) return null;
+        int dashIdx = token.IndexOf('-');
+        string head = dashIdx > 0 ? token.Substring(0, dashIdx) : token;
+        int val;
+        return int.TryParse(head, NumberStyles.Integer, CultureInfo.InvariantCulture, out val) ? (int?)val : null;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AttributeTag { public uint Attributes; public uint Tag; }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandleEx(Microsoft.Win32.SafeHandles.SafeFileHandle handle, int infoClass, out AttributeTag info, uint size);
+    private static bool IsCloudPlaceholderTag(uint tag) { return (tag & 0xFFFF0FFFu) == 0x9000001Au; }
+    private static bool CanRenameFile(FileInfo file)
+    {
+        if ((file.Attributes & FileAttributes.ReparsePoint) == 0) return true;
+        // Cloud placeholders are reparse points too. Inspect the tag without
+        // following symlinks or downloading the file's contents.
+        using (var handle = CreateFile(file.FullName, 0, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero))
+        {
+            AttributeTag info;
+            return !handle.IsInvalid && GetFileInformationByHandleEx(handle, 9, out info, 8) && IsCloudPlaceholderTag(info.Tag);
+        }
     }
 
     private void ValidateRenamePlan(bool capture)
@@ -1170,7 +1344,7 @@ internal sealed partial class JianYingEngine
             string dst = Convert.ToString(item["target"]);
             FileInfo sInfo = new FileInfo(src);
             FileInfo dInfo = new FileInfo(dst);
-            if (!sInfo.Exists || (sInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+            if (!sInfo.Exists || !CanRenameFile(sInfo))
             {
                 throw new InvalidOperationException("文件路径已变化或超出所选目录，请重新预览。");
             }
@@ -1212,7 +1386,8 @@ internal sealed partial class JianYingEngine
         {
             throw new InvalidOperationException("请选择存在的目标文件夹或拖入待改名文件。");
         }
-        Match m = Regex.Match(template, @"\d+");
+        template = (template ?? "").Trim();
+        Match m = Regex.Match(template, @"\d+(?:-\d+)?");
         if (!m.Success)
         {
             throw new InvalidOperationException("模板必须包含一个数字，例如：短剧名称_第1集");
@@ -1233,11 +1408,11 @@ internal sealed partial class JianYingEngine
         foreach (var fi in files)
         {
             string stem = Path.GetFileNameWithoutExtension(fi.Name);
-            int? ep = ExtractEpisodeNumber(stem);
-            string newName = ep.HasValue ? prefix + ep.Value + suffix + fi.Extension : null;
+            string ep = ExtractEpisodeToken(stem);
+            string newName = ep != null ? prefix + ep + suffix + fi.Extension : null;
             if (newName == null || usedTargets.Contains(Path.Combine(fi.DirectoryName, newName))) {
                 if (!string.IsNullOrWhiteSpace(folder)) continue;
-                int first; if (!int.TryParse(m.Value, out first)) throw new InvalidOperationException("模板起始数字过大。");
+                int first; if (!int.TryParse(m.Value.Split('-')[0], out first)) throw new InvalidOperationException("模板起始数字过大。");
                 int candidate = checked(first + plan.Count);
                 do { newName = prefix + candidate + suffix + fi.Extension; candidate = checked(candidate + 1); }
                 while (usedTargets.Contains(Path.Combine(fi.DirectoryName, newName)) || File.Exists(Path.Combine(fi.DirectoryName, newName)) && !string.Equals(fi.FullName, Path.Combine(fi.DirectoryName, newName), StringComparison.OrdinalIgnoreCase));
@@ -1746,29 +1921,26 @@ internal sealed partial class JianYingEngine
         switch (action)
         {
             case "scan":
-                _webScan = args.Contains("webScan") && args["webScan"] is bool && (bool)args["webScan"];
+                _failedExport = null;
+                _reuseLocalScan = args.Contains("reuseLocalScan") && args["reuseLocalScan"] is bool && (bool)args["reuseLocalScan"];
+                _localScan = _reuseLocalScan || args.Contains("localScan") && args["localScan"] is bool && (bool)args["localScan"];
+                _webScan = !_localScan && args.Contains("webScan") && args["webScan"] is bool && (bool)args["webScan"];
                 BeginOperation(RunScopedScan);
                 break;
 
             case "wizard":
+                _failedExport = null;
                 lock (_lock)
                 {
                     var next = NextCoordinateTemplateIdentity();
-                    _recordingCoords = new Dictionary<string, int[]>
-                    {
-                        { "export", null },
-                        { "confirm", null },
-                        { "popup_close", null },
-                        { "close_btn", null },
-                        { "draft_close", null }
-                    };
+                    _recordingCoords = NormalizeCoordinates(null);
                     _recordingColor = null;
                     _recordingImages = new Dictionary<string, string>();
                     _recordingFrames = new Dictionary<string, int[]>();
                     _recordingTemplateName = next.Item1;
                     _recordingTemplatePath = next.Item2;
                     _recState = "export";
-                    string firstStep = _exportMode == "wait_close" ? "[1/4]" : "[1/3]";
+                    string firstStep = "[1/" + RecordingSteps(_exportMode).Length + "]";
                     _guide = firstStep + " 鼠标放在【导出】上 → 按 F8";
                     Log("向导开始，完成后将保存为本地坐标模板【" + next.Item1 + "】");
                 }
@@ -1778,6 +1950,9 @@ internal sealed partial class JianYingEngine
             case "export":
                 {
                     int idx = args.Contains("index") ? Convert.ToInt32(args["index"]) : 0;
+                    bool retry = args.Contains("retry") && Convert.ToBoolean(args["retry"]);
+                    if (retry && (!CanResumeExport() || idx != _failedExport.Index)) throw new InvalidOperationException("重试记录已失效，请回到首页重新扫描。");
+                    ExportCursor resume = retry ? _failedExport : null;
                     if (_resolutionMismatch) throw new InvalidOperationException("显示分辨率与模板不同，请重新录制坐标。");
                     if (!ModeCoordsReady()) throw new InvalidOperationException("请先录制完整坐标。");
                     ValidateExportCoordinates(_exportMode);
@@ -1786,15 +1961,18 @@ internal sealed partial class JianYingEngine
                     if (idx < 0 || idx >= _drafts.Count) idx = 0;
                     string nm = _drafts[idx].Item3;
                     int count = _drafts.Count - idx;
-                    string modeName = _exportMode == "return_home" ? "收起至首页" : "等待完成关闭";
+                    string modeName = ExportModeName(_exportMode);
                     AskYesNo(
-                        "确认开始",
-                        string.Format("模式：【{0}】\n将从【{1}】(第{2}个) 开始\n共 {3} 个待导出，确认？", modeName, nm, idx + 1, count),
+                        retry ? "确认重试" : "确认开始",
+                        retry ? string.Format("将从【{0}】失败的步骤继续，并继续后续 {1} 个草稿。已完成的导出步骤不会重复执行。请保持剪映当前界面。", nm, count - 1) :
+                            string.Format("模式：【{0}】\n将从【{1}】(第{2}个) 开始\n共 {3} 个待导出，确认？", modeName, nm, idx + 1, count) +
+                            (IsDualMode(_exportMode) ? "\n请确保每集字幕轨道可见、位置一致。先导出成片，再隐藏录制的字幕轨道，点击导出并确认。沿用剪映中的导出名称，最终字幕保持隐藏。" +
+                                (_exportMode == "dual_wait_close" ? "两版均完成后关闭草稿。" : "最后收起至首页，无字幕版由剪映在后台完成。") : ""),
                         () =>
                         {
                             ValidateDraftQueue();
                             Send(new Dictionary<string, object> { { "event", "minimize" } });
-                            BeginOperation(gen => RunExportLoop(idx, _exportMode, gen));
+                            BeginOperation(gen => RunExportLoop(idx, _exportMode, gen, resume));
                         }
                     );
                 }
@@ -1907,10 +2085,13 @@ internal sealed partial class JianYingEngine
             case "settings":
                 {
                     string mode = args.Contains("mode") ? Convert.ToString(args["mode"]) : _exportMode;
-                    if (mode != "return_home" && mode != "wait_close") throw new InvalidOperationException("无法保存导出模式。");
+                    if (!IsExportMode(mode)) throw new InvalidOperationException("无法保存导出模式。");
                     string waitsMode = args.Contains("waitsMode") ? Convert.ToString(args["waitsMode"]) : mode;
-                    if (waitsMode != "return_home" && waitsMode != "wait_close") throw new InvalidOperationException("无法保存等待时间所属模式。");
-                    var target = waitsMode == "wait_close" ? _stepWaitsWaitClose : _stepWaitsReturnHome;
+                    if (!IsExportMode(waitsMode)) throw new InvalidOperationException("无法保存等待时间所属模式。");
+                    int retryCount = _exportRetryCount;
+                    if (args.Contains("retryCount") && (!int.TryParse(Convert.ToString(args["retryCount"]), out retryCount) || retryCount < 0 || retryCount > 5))
+                        throw new InvalidOperationException("失败重试次数应为 0–5 次；0 表示关闭。");
+                    var target = WaitProfile(waitsMode);
                     var next = new Dictionary<string, double>(target);
                     if (args.Contains("waits")) {
                         var values = args["waits"] as IDictionary;
@@ -1924,7 +2105,26 @@ internal sealed partial class JianYingEngine
                     }
                     // Validate the whole request before mutating either profile.
                     foreach (var pair in next) target[pair.Key] = pair.Value;
-                    _exportMode = mode; SaveConfig(); RefreshGuideBadge();
+                    if (_exportMode != mode) {
+                        _failedExport = null;
+                        if (!string.IsNullOrEmpty(_activeTemplatePath)) _modeTemplates[_exportMode] = Path.GetFileName(_activeTemplatePath);
+                        _exportMode = mode; SelectModeTemplate(mode);
+                    }
+                    _exportRetryCount = retryCount;
+                    if (!SaveConfig()) throw new InvalidOperationException("导出设置保存失败，请检查目录权限或磁盘空间。");
+                    RefreshGuideBadge();
+                }
+                break;
+
+            case "select_template":
+                {
+                    string id = Convert.ToString(args["id"] ?? "");
+                    if (string.IsNullOrWhiteSpace(id) || Path.GetFileName(id) != id ||
+                        !GetCoordinateTemplateRecords().Any(r => Convert.ToString(r["id"]) == id) ||
+                        !LoadCoordinateTemplate(Path.Combine(_dataDir, id))) throw new InvalidOperationException("坐标模板无效，请重新选择或录制。");
+                    _failedExport = null;
+                    if (!SaveConfig()) throw new InvalidOperationException("模板已载入，但保存失败，请检查目录权限或磁盘空间。");
+                    ShowNotice("模板已切换", _activeTemplateName + " · " + ExportModeName(_exportMode));
                 }
                 break;
 

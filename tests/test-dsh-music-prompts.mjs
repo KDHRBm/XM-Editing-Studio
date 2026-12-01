@@ -16,6 +16,9 @@ const body = {
   tracks, hint: '不要人声，按主线情绪选曲', customKeywords: '悬疑，亲情',
 };
 const data = messages => JSON.parse(messages[1].content);
+const sceneCandidates = (episode, segment) => ({
+  ...segment, candidates: segment.candidateRefs.map(ref => episode.candidates.find(track => track.ref === ref)),
+});
 const analysis = index => ({ summary: cases[index === 0 ? 0 : 2].script, keywords: index === 0 ? ['阴谋', '悬疑'] : ['温暖', '亲情'] });
 const reason = unit => `${unit.summary.slice(0, 22)}；曲名的${unit.keywords[0]}与人物处境一致，适合承接本段情绪。`;
 const matches = (unit, group) => unit.candidates.filter(track => track.title.includes(group === 0 ? '阴谋' : '温暖')).slice(0, 5).map(track => ({ ref: track.ref, reason: reason(unit) }));
@@ -133,7 +136,12 @@ test('DSH single and batch segmentation preserve scene boundaries and do not mix
       const unit = batch ? context.episodes[0] : context;
       assert.equal(unit.originalScript, script);
       assert.deepEqual(unit.segments.map(segment => [segment.startLine, segment.endLine]), [[1, 1], [2, 2]]);
-      const answer = unit.segments.map((segment, index) => ({ id: segment.id, matches: batch ? matches(segment, index) : segment.musicTitles.filter(track => track.id.startsWith(`music-${index}-`)).slice(0, 5).map(track => ({ id: track.id, reason: reason(segment) })) }));
+      if (batch) {
+        assert.equal(unit.candidates.length, tracks.length);
+        assert(unit.segments.every(segment => segment.candidateRefs.length === tracks.length && !segment.candidates));
+        assert.deepEqual(new Set(unit.segments[0].candidateRefs), new Set(unit.segments[1].candidateRefs));
+      }
+      const answer = unit.segments.map((segment, index) => ({ id: segment.id, matches: batch ? matches(sceneCandidates(unit, segment), index) : segment.musicTitles.filter(track => track.id.startsWith(`music-${index}-`)).slice(0, 5).map(track => ({ id: track.id, reason: reason(segment) })) }));
       return JSON.stringify(batch ? { episodes: [{ id: 'episode-a', segments: answer }] } : { segments: answer });
     }, { companyDsh: true });
     assert.equal(calls, 2);
@@ -192,7 +200,7 @@ test('DSH single and batch supplements keep the skill in stage two and only requ
       }
       const answer = unit.segments.map(segment => {
         const group = segment.startLine - 1;
-        const choices = batch ? matches(segment, group) : segment.musicTitles.filter(track => track.id.startsWith(`music-${group}-`)).slice(0, 5).map(track => ({ id: track.id, reason: reason(segment) }));
+        const choices = batch ? matches(sceneCandidates(unit, segment), group) : segment.musicTitles.filter(track => track.id.startsWith(`music-${group}-`)).slice(0, 5).map(track => ({ id: track.id, reason: reason(segment) }));
         return { id: segment.id, matches: calls === 2 && group === 1 ? choices.slice(0, 1) : choices, noMatchReason: '' };
       });
       return JSON.stringify(batch ? { episodes: [{ id: 'ep-a', segments: answer }] } : { segments: answer });

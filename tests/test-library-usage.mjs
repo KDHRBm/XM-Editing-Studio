@@ -43,6 +43,7 @@ const { MusicLibrary, musicUsage, clearCurrentLibraryMatch } = await import('dat
 let slots = [], cursor = 0, catalog = { directories: [], tracks, revision: 'fixture' };
 globalThis.blackObsidian = { getMusicLibrary: async () => catalog };
 globalThis.i = {
+  useDeferredValue: value => value,
   useRef: value => ({ current: value }),
   createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
   useState(initial) {

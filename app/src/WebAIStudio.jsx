@@ -7,7 +7,7 @@ export function WebAIStudio({ active, onNavigate }) {
   const [task, setTask] = i.useState(null), [opened, setOpened] = i.useState(''), [manualReply, setManualReply] = i.useState('');
   const taskRef = i.useRef(null);
   const provider = task?.provider || opened || manualProvider;
-  const visible = active || (!!task && !task.manualWeb) || !!opened;
+  const visible = active;
   const [status, setStatus] = i.useState(null);
   const [error, setError] = i.useState('');
   const [notice, setNotice] = i.useState('');
@@ -55,10 +55,22 @@ export function WebAIStudio({ active, onNavigate }) {
   i.useEffect(() => {
     if (!api?.onWebAnalysisTask) return;
     let live = true, receivedEvent = false;
-    const receive = value => { if (live) { setTask(value); if (taskRef.current?.token !== value?.token) { setManualReply(''); setError(''); } taskRef.current = value; if (value) setOpened(''); } };
+    const receive = value => { if (live) {
+      const fresh = value && taskRef.current?.id !== value.id;
+      setTask(value);
+      if (taskRef.current?.token !== value?.token) { setManualReply(''); setError(''); }
+      taskRef.current = value;
+      if (value) setOpened('');
+      // Navigate once per task, never on every token/stage/progress update.
+      if (fresh && !value.manualWeb && !floating) onNavigate('webai');
+    } };
     const unsubscribe = api.onWebAnalysisTask(value => { receivedEvent = true; receive(value); });
     void api.getWebAnalysisTask().then(value => { if (!receivedEvent) receive(value); }).catch(() => {});
-    const open = event => { if (WEB_AI_PROVIDERS.some(p => p.id === event.detail)) { setOpened(event.detail); setProvider(event.detail); } };
+    const open = event => {
+      if (floating || !WEB_AI_PROVIDERS.some(p => p.id === event.detail)) return;
+      if (!taskRef.current) { setOpened(event.detail); setProvider(event.detail); }
+      onNavigate('webai');
+    };
     window.addEventListener('xm-open-web-ai', open);
     return () => { live = false; unsubscribe(); window.removeEventListener('xm-open-web-ai', open); };
   }, []);
@@ -85,7 +97,7 @@ export function WebAIStudio({ active, onNavigate }) {
     try { if (!api?.copyWebAITask) throw new Error('请更新桌面程序后使用剧本复制。'); await api.copyWebAITask(projects.project.draft, purpose); setNotice('已完整复制当前剧本和任务指令，保留原始标点。请粘贴到下方网页，确认后发送。'); }
     catch (err) { setError(err.message || '复制失败，请重试。'); }
   };
-  return <section className={`bos-script bos-web-ai${task || opened ? ' bos-web-ai-overlay' : ''}`} hidden={!visible} aria-label="国内 AI 与公司工作区">
+  return <section className="bos-script bos-web-ai" hidden={!visible} aria-label="国内 AI 与公司工作区">
     {(task || opened) && <div className="bos-web-ai-task-heading"><strong>{task ? `${current.name} · ${task.stage}` : `${current.name} · ${pageName}登录`}</strong><div className="bos-script-actions">{task?.manualWeb && <button type="button" onClick={() => onNavigate('batch')}>前往 DeepSeek 分析结果</button>}<button type="button" onClick={() => task ? taskAction('cancel') : setOpened('')}>{task?.kind === 'draft-scan' ? '中断扫描 · F10' : task ? '中断分析' : '返回工作空间'}</button></div></div>}
      {task && <div className="bos-web-ai-task"><p role="status">{task.message}</p><div className="bos-script-actions"><button type="button" onClick={() => taskAction('copy')}>复制当前任务</button><small>{task.manualOnly ? `复制任务到 ${current.name} 官网发送，再将完整回答粘贴到下方导入。` : task.manualWeb ? task.requiresPaste ? '请手动发送音乐匹配提示词，复制完整回答到「DeepSeek 分析结果」的音乐推荐结果框并导入。' : '请手动发送；剧情解析回答会自动读取，音乐匹配回答需手动复制到结果选项卡。' : '网页回答会自动读取并接回原任务，无需 API 配置。'}</small></div>{!task.manualWeb && <details open={task.manualOnly || undefined}><summary>{task.manualOnly ? `粘贴 ${current.name} 完整回答` : "网页无法自动读取时，粘贴回答继续"}</summary><textarea aria-label="网页分析结果" value={manualReply} onChange={event => setManualReply(event.target.value)} rows={3} placeholder="粘贴网页返回的完整 JSON 回答" /><button type="button" disabled={!manualReply.trim()} onClick={() => taskAction('import')}>导入结果并继续</button></details>}</div>}
     <div className="bos-web-ai-bar">

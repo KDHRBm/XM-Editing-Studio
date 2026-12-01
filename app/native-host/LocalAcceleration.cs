@@ -72,12 +72,12 @@ namespace XM.Native {
             object usage = LocalAcceleration.Usage(null);
             if (running) try {
                 using (var cts = new CancellationTokenSource(1500))
-                using (var response = await http.GetAsync(LocalModelHost + "/api/ps", cts.Token)) {
+                using (var response = await localModelHttp.GetAsync(LocalModelHost + "/api/ps", cts.Token)) {
                     if (response.IsSuccessStatusCode) usage = LocalAcceleration.Usage(J.Decode(await response.Content.ReadAsStringAsync()));
                 }
             } catch { /* Unknown usage must not appear as CPU-only or idle. */ }
             object settings = ReadLocalAcceleration();
-            bool owned = localModelServer != null && !localModelServer.HasExited;
+            bool owned = OwnsLocalModelListener();
             return J.Obj("settings", settings, "resolvedMode", LocalAcceleration.Resolve(settings, hardware, LocalRuntime),
                 "activeSettings", owned ? localAccelerationActive : null,
                 "restartRequired", running && (!owned || J.Encode(settings) != J.Encode(localAccelerationActive)),

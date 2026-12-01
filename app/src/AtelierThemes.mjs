@@ -2,6 +2,7 @@
 // The original app does not expose its theme tokens as a public file.
 const entries = [
   ['original', '原始', '深色工作室', 'dark', '#141821', '#202735', '#e9bf78', '#f3f1e9'],
+  ['signal-desk', '青蓝工作台', '石墨深色 · 青蓝强调', 'dark', '#11151a', '#1b222a', '#76dfce', '#e9eff3'],
   ['paper-studio', '纸感工作室', '暖白纸页 · 墨绿书签', 'light', '#f3eddf', '#fffaf0', '#416c5e', '#302c28'],
   ['ink-wash', '水墨国风', '宣纸留白 · 朱红点睛', 'light', '#ebe9dd', '#f8f6ed', '#a13f36', '#272c2b'],
   ['risograph', '孔版印刷', '暖纸 · 青红叠印', 'light', '#f3e5ca', '#fff4dc', '#b74748', '#343634'],

@@ -43,14 +43,16 @@ namespace XM.Native {
             aiInput.Invalidate();
             StopLocalModels();
             StopVoice();
+            CancelVideoRepair();
             foreach (var item in requests) item.Value.Cancel();
             browserWatermark.Dispose();
             updateClosing.Cancel();
             if (wmRunning) { wmCancelled = true; try { await watermarkEngine.Call("cancel", null, false, 5000, true); } catch {} }
             if (wmTask != null) await wmTask;
+            if (videoRepairTask != null) await videoRepairTask;
             await StopCompanion(); StopClipboard();
             if (progressWindow != null) progressWindow.Dispose();
-            jyEngine.Dispose(); watermarkEngine.Dispose(); periodEngine.Dispose(); http.Dispose();
+            jyEngine.Dispose(); watermarkEngine.Dispose(); periodEngine.Dispose(); localModelHttp.Dispose(); http.Dispose();
         }
         private async Task<object> Dispatch(WebView2 sender, string command, Dictionary<string, object> p) {
             switch (command) {
@@ -73,9 +75,9 @@ namespace XM.Native {
                 case "music-library-list": return await ReadLibrary();
                 case "music-library-refresh": return await RefreshLibrary();
                 case "music-library-connect": { string folder = ChooseFolder(); return folder.Length > 0 ? await ConnectMusicFolders(new[] { folder }) : await ReadLibrary(); }
-                case "music-library-disconnect": { await ReadLibrary(); musicRoots.RemoveAll(root => J.Hash(root.ToLowerInvariant()) == J.Str(p, "id")); SaveLibrary(); return await RefreshLibrary(); }
+                case "music-library-disconnect": { await WaitForLibraryScan(); musicRoots.RemoveAll(root => J.Hash(root.ToLowerInvariant()) == J.Str(p, "id")); SaveLibrary(); return await RefreshLibrary(); }
                 case "prepare-music-drag": return PrepareDrag(p);
-                case "start-music-drag": { string path = ResolveDrag(J.Str(p, "token")); sender.DoDragDrop(new DataObject(DataFormats.FileDrop, new[] { path }), DragDropEffects.Copy); return null; }
+                case "start-music-drag": { string path = ResolveDrag(J.Str(p, "token")); BrowserInput.PrepareNativeDrag(sender); sender.DoDragDrop(new DataObject(DataFormats.FileDrop, new[] { path }), DragDropEffects.Copy); return null; }
                 case "period-status": return await PeriodStatus("status");
                 case "period-probe": return await PeriodStatus("probe");
                 case "period-enabled": return await ConfigurePeriod(J.Bool(p, "enabled"), J.Str(p, "mode", "compatible"), false);
@@ -91,6 +93,8 @@ namespace XM.Native {
                     catch { if (action == "scan") webScanActive = false; throw; }
                 }
                 case "jianying-files": return ChooseFiles("视频、音频和字幕|*.mp4;*.mov;*.avi;*.mkv;*.mp3;*.wav;*.srt;*.ass|所有文件|*.*");
+                case "video-repair-files": return ChooseFiles(VideoRepair.VideoFilter);
+                case "video-repair": return await VideoRepairAction(J.Str(p, "action"), J.Get(p, "input"));
                 case "progress-action": return await ProgressAction(J.Str(p, "action"));
                 case "web-ai-layout": return await LayoutAI(p);
                 case "web-ai-action": return await AIAction(p);
@@ -114,10 +118,14 @@ namespace XM.Native {
             string url = J.Str(p, "url"), id = J.Str(p, "requestId", Guid.NewGuid().ToString("N"));
             if (!Http(url)) throw new Exception("只支持 HTTP 或 HTTPS 请求。");
             Uri parsed = new Uri(url);
-            bool localRequest = parsed.Host == "127.0.0.1" && parsed.Port == 11435;
+            bool localRequest = parsed.Scheme == Uri.UriSchemeHttp && parsed.Host == "127.0.0.1" && parsed.Port == LocalModelPort.Default;
             if (localRequest) BeginLocalInference();
             try {
-            if (localRequest) await StartLocalModelServer();
+            if (localRequest) {
+                await StartLocalModelServer();
+                if (!OwnsLocalModelListener()) throw new Exception("剪辑台的本地服务已断开，请重新启动后再试。");
+                url = new UriBuilder(parsed) { Port = localModelPort }.Uri.AbsoluteUri;
+            }
             using (var cts = new CancellationTokenSource(Math.Min(900000, Math.Max(1000, (int)J.Num(p, "timeout", 240000))))) {
                 if (!requests.TryAdd(id, cts)) throw new Exception("重复的请求编号。");
                 try {
@@ -128,7 +136,7 @@ namespace XM.Native {
                             if (new[] { "host", "content-length", "connection", "transfer-encoding" }.Contains(header.Key.ToLowerInvariant())) continue;
                             if (!req.Headers.TryAddWithoutValidation(header.Key, Convert.ToString(header.Value)) && req.Content != null) { req.Content.Headers.Remove(header.Key); req.Content.Headers.TryAddWithoutValidation(header.Key, Convert.ToString(header.Value)); }
                         }
-                        using (var response = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token)) {
+                        using (var response = await (localRequest ? localModelHttp : http).SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token)) {
                             using (var stream = await response.Content.ReadAsStreamAsync()) using (var memory = new MemoryStream()) {
                                 var buffer = new byte[32768]; int count;
                                 while ((count = await stream.ReadAsync(buffer, 0, buffer.Length, cts.Token)) > 0) { if (memory.Length + count > 24 * 1024 * 1024) throw new Exception("接口返回内容过大。"); memory.Write(buffer, 0, count); }

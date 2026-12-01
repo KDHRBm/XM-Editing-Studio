@@ -58,6 +58,23 @@ test('large batches group multiple episodes with explicit size limits and preser
   const group = nextBatchGroup(many.map((task, index) => ({ ...task, id: String(index), status: 'queued', settings, script: 'x'.repeat(29000) })));
   assert.equal(group.length, 2);
 });
+test('a failed matching request saves the available episode before stopping subsequent groups', async () => {
+  let calls = 0;
+  const f = fixture({
+    groupLimits: () => ({ episodes: 1 }),
+    analyze: async group => {
+      calls++;
+      return f.result(group).map(result => ({ ...result, haltReason: '选曲请求失败' }));
+    },
+  });
+  await f.queue.initialize();
+  await f.queue.import(episodes(), settings);
+  await f.queue.start();
+  assert.equal(calls, 1);
+  assert.deepEqual(f.data.tasks.map(task => task.status), ['complete', 'queued', 'queued']);
+  assert(f.data.tasks[0].result.analysis);
+  assert.equal(f.queue.snapshot().progress.status, 'error');
+});
 test('manual DeepSeek jobs remain separate from automatic jobs for the same script', async () => {
   const f = fixture(); await f.queue.initialize();
   const one = [episodes()[0]];
@@ -132,7 +149,7 @@ test('web batch matching uses short references and restores the exact local musi
     return JSON.stringify({ episodes: context.episodes.map(episode => ({ id: episode.id, matches: episode.candidates.slice(0, 5).map((track, index) => ({ [index % 2 ? 'id' : 'ref']: track.ref, reason: '发现秘密后遭到追赶，悬疑曲名契合紧张局面。' })), noMatchReason: '' })) });
   });
   assert.equal(requests.length, 2);
-  assert.ok(requests[1].episodes[0].candidates.length <= 20);
+  assert.equal(requests[1].episodes[0].candidates.length, 48);
   assert.ok(requests[1].episodes[0].candidates.every(track => /^M\d+$/.test(track.ref) && !('id' in track)));
   assert.equal(result.episodes[0].value.matches.length, 5);
   assert.ok(result.episodes[0].value.matches.every(match => tracks.some(track => track.id === match.id)));
@@ -152,6 +169,92 @@ test('web batch matching reports an invalid reference without accepting an inven
   assert.equal(value.matches.length, 0);
   assert.equal(value.matchStatus, 'invalid');
   assert.match(value.warning, /候选编号无效/);
+});
+
+test('domestic web analysis rotates episode windows of 60 and filters without shifting the next window', async () => {
+  const tracks = Array.from({ length: 360 }, (_, index) => ({ id: `music-${index + 1}`, title: `悬疑配乐 ${index + 1}`, excluded: index === 0 }));
+  for (const episodeNumber of [1, 2, 3, 4, 5, 6, 12]) {
+    let calls = 0;
+    const id = `ep-${episodeNumber}`;
+    const result = await analyzeWithWeb('batch-library-match', { tracks, episodes: [{ id, episodeNumber, script: '警察循着脚印寻找证据。' }] }, async messages => {
+      if (++calls === 1) return JSON.stringify({ episodes: [{ id, summary: '警察寻找证据', keywords: ['悬疑'] }] });
+      const [{ candidates }] = JSON.parse(messages[1].content).episodes;
+      const start = (episodeNumber - 1) % 5 * 60;
+      assert.deepEqual(new Set(candidates.map(track => track.title)), new Set(tracks.slice(start, start + 60).filter(track => !track.excluded).map(track => track.title)));
+      return JSON.stringify({ episodes: [{ id, matches: candidates.slice(0, 5).map(track => ({ ref: track.ref, reason: '警察循着脚印追查证据，悬疑配乐能衬托线索尚未揭晓的紧张感。' })) }] });
+    }, { companyDsh: true });
+    assert.equal(calls, 2);
+    assert.equal(result.episodes[0].value.matches.length, 5);
+  }
+});
+
+test('empty music selections advance beyond the first five windows, only for missing scenes', async () => {
+  const tracks = Array.from({ length: 361 }, (_, i) => ({ id: `music-${i + 1}`, title: `配乐-${i + 1}` }));
+  const batch = { tracks, segmented: true, episodes: [{ id: 'episode-1', episodeNumber: 1, script: '两人在雨夜重逢。\n警察循着脚印寻找证据。' }] };
+  const stages = [];
+  const result = await analyzeWithWeb('batch-library-match', batch, async (messages, stage) => {
+    stages.push(stage);
+    const id = 'episode-1';
+    if (stages.length === 1) return JSON.stringify({ episodes: [{ id, summary: '先重逢，随后开始追查。', keywords: ['温暖'], segments: [
+      { title: '雨夜重逢', startLine: 1, endLine: 1, summary: '两人在雨夜重逢。', keywords: ['温暖'] },
+      { title: '追查证据', startLine: 2, endLine: 2, summary: '警察循着脚印寻找证据。', keywords: ['悬疑'] },
+    ] }] });
+    const [{ segments, candidates }] = JSON.parse(messages[1].content).episodes;
+    assert.deepEqual(segments.map(segment => segment.id), stages.length === 2 ? ['segment-1', 'segment-2'] : ['segment-2']);
+    const start = (stages.length - 2) * 60;
+    assert.deepEqual(new Set(candidates.map(track => track.title)), new Set(tracks.slice(start, start + 60).map(track => track.title)));
+    return JSON.stringify({ episodes: [{ id, segments: segments.map(segment => {
+      const matches = segment.id === 'segment-1' || start === 300
+        ? segment.candidateRefs.slice(0, 5).map(ref => ({ ref, reason: '曲名的情绪呼应本段剧情。' })) : [];
+      return { id: segment.id, matches, noMatchReason: matches.length ? '' : '本批曲目情绪与追查情节不符。' };
+    }) }] });
+  }, { companyDsh: true });
+  const [first, second] = result.episodes[0].value.segments;
+  assert.equal(stages.length, 7);
+  assert.match(stages.at(-1), /顺延匹配.*6\/7/);
+  assert.equal(first.evaluated, 60);
+  assert.equal(second.evaluated, 360);
+  assert.ok(second.matches.every(match => Number(match.id.split('-')[1]) > 300));
+});
+
+test('window search wraps once, skips excluded candidates, and reports exhaustion without repeats', async () => {
+  const tracks = Array.from({ length: 125 }, (_, i) => ({ id: `music-${i + 1}`, title: `配乐-${i + 1}`, excluded: i >= 120 || i === 0 }));
+  const id = 'episode-2', tried = [];
+  const batch = { tracks, episodes: [{ id, episodeNumber: 2, script: '两人在雨夜重逢。' }], recentEpisodes: [{ episodeNumber: 1, trackIds: ['music-61'] }] };
+  const result = await analyzeWithWeb('batch-library-match', batch, async (messages, stage) => {
+    if (stage.startsWith('联合分析')) return JSON.stringify({ episodes: [{ id, summary: '两人重逢。', keywords: ['温暖'] }] });
+    const [{ candidates }] = JSON.parse(messages[1].content).episodes;
+    tried.push(new Set(candidates.map(track => track.title)));
+    return JSON.stringify({ episodes: [{ id, matches: [], noMatchReason: '候选与重逢情绪不符。' }] });
+  });
+  assert.deepEqual(tried, [new Set(tracks.slice(61, 120).map(track => track.title)), new Set(tracks.slice(1, 60).map(track => track.title))]);
+  const value = result.episodes[0].value;
+  assert.equal(value.matchStatus, 'no-match');
+  assert.equal(value.evaluated, 118);
+  assert.match(value.noMatchReason, /已筛完 118 首/);
+});
+
+test('a provider failure during window search preserves already matched episodes', async () => {
+  const tracks = Array.from({ length: 180 }, (_, i) => ({ id: `music-${i + 1}`, title: `配乐-${i + 1}` }));
+  const episodes = [1, 2].map(episodeNumber => ({ id: `episode-${episodeNumber}`, episodeNumber, script: '两人在雨夜重逢。' }));
+  let calls = 0;
+  const result = await analyzeWithWeb('batch-library-match', { tracks, episodes }, async (messages, stage) => {
+    calls++;
+    if (stage.startsWith('联合分析')) return JSON.stringify({ episodes: episodes.map(({ id }) => ({ id, summary: '雨夜重逢', keywords: ['温暖'] })) });
+    const payload = JSON.parse(messages[1].content);
+    if (stage.startsWith('顺延匹配')) {
+      assert.deepEqual(payload.episodes.map(item => item.id), ['episode-2']);
+      throw new Error('已达到网页额度');
+    }
+    return JSON.stringify({ episodes: payload.episodes.map(({ id, candidates }, index) => ({
+      id, matches: index ? [] : candidates.slice(0, 5).map(({ ref }) => ({ ref, reason: '呼应温暖的重逢。' })),
+      noMatchReason: index ? '候选情绪不符。' : '',
+    })) });
+  });
+  assert.equal(calls, 3);
+  assert.match(result.haltReason, /已达到网页额度/);
+  assert.equal(result.episodes[0].value.matches.length, 5);
+  assert.equal(result.episodes[1].value.matchStatus, 'invalid');
 });
 test('one-shot batch punctuation protection does not change workspace settings or lose words', async () => {
   let text = ''; let tick;

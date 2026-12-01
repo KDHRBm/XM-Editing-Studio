@@ -23,7 +23,7 @@ export function createJianyingHost({ appDirectory, dataDirectory, minimize = () 
   const exportProgress = value => {
     if (closing || !['preparing', 'running', 'stopping', 'complete', 'error', 'cancelled'].includes(value.stage) || typeof value.id !== 'string' || typeof value.message !== 'string') return;
     if (value.stage !== 'preparing' && (exportTask?.id !== value.id || terminal(exportTask))) return;
-    if (!Number.isInteger(value.total) || value.total < 1 || value.total > 200 || !Number.isInteger(value.completed) || value.completed < 0 || value.completed > value.total || !Number.isInteger(value.current) || value.current < 0 || value.current > value.total || !['return_home', 'wait_close'].includes(value.mode)) return;
+    if (!Number.isInteger(value.total) || value.total < 1 || value.total > 200 || !Number.isInteger(value.completed) || value.completed < 0 || value.completed > value.total || !Number.isInteger(value.current) || value.current < 0 || value.current > value.total || !['return_home', 'wait_close', 'dual_subtitle', 'dual_wait_close'].includes(value.mode)) return;
     const avoid = Array.isArray(value.avoid) ? value.avoid.slice(0, 210).filter(point => Array.isArray(point) && point.length === 2 && point.every(n => Number.isFinite(n) && n >= 0 && n <= 100000)) : [];
     exportTask = { id: value.id, operation: 'export', stage: value.stage, message: value.message.slice(0, 600), total: value.total, completed: value.completed, current: value.current, mode: value.mode, draftName: String(value.draftName || '').slice(0, 200), avoid };
     onExportProgress(exportTask);
@@ -31,7 +31,7 @@ export function createJianyingHost({ appDirectory, dataDirectory, minimize = () 
   const recordingProgress = value => {
     if (closing || !['preparing', 'recording', 'retry', 'complete', 'error', 'cancelled'].includes(value.stage) || typeof value.id !== 'string' || typeof value.message !== 'string') return;
     if (value.stage !== 'preparing' && (recording?.id !== value.id || terminal(recording))) return;
-    if (!['return_home', 'wait_close'].includes(value.mode) || value.total !== (value.mode === 'wait_close' ? 4 : 3) || !Number.isInteger(value.current) || value.current < 1 || value.current > value.total || !Number.isInteger(value.completed) || value.completed < 0 || value.completed > value.total) return;
+    if (!['return_home', 'wait_close', 'dual_subtitle', 'dual_wait_close'].includes(value.mode) || value.total !== (value.mode === 'dual_wait_close' ? 8 : value.mode === 'dual_subtitle' ? 7 : value.mode === 'wait_close' ? 4 : 3) || !Number.isInteger(value.current) || value.current < 1 || value.current > value.total || !Number.isInteger(value.completed) || value.completed < 0 || value.completed > value.total) return;
     recording = { id: value.id, operation: 'recording', stage: value.stage, message: value.message.slice(0, 600), mode: value.mode, total: value.total, current: value.current, completed: value.completed, step: String(value.step || '').slice(0, 30), skipAvailable: value.skipAvailable === true };
     onRecordingProgress(recording);
   };
@@ -126,7 +126,7 @@ export function createJianyingHost({ appDirectory, dataDirectory, minimize = () 
     async run(action, args = {}, selectedConnection) {
       if (!allowed.has(action) || !args || typeof args !== 'object' || JSON.stringify(args).length > 500000) throw new Error('无效的剪映 AI 操作。');
       if (action === 'stop') { controller?.abort(); webScan?.close(); fallbackGemini = null; useFallback = false; }
-      if (action === 'scan' || action === 'preview' && args.ai) {
+      if (action === 'scan' && args.localScan !== true || action === 'preview' && args.ai) {
         const web = isDeepSeekScan(selectedConnection);
         if (web && (action !== 'scan' || !webScan)) throw new Error('DeepSeek 网页连接仅用于草稿扫描。');
         if (!web) buildJianyingAIRequest(selectedConnection, { prompt: 'validate' });

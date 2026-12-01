@@ -1,5 +1,12 @@
 小马剪辑台：第三方组件说明
 
+LazyCut fork compatibility reference (2026-11-19): https://github.com/Kirota233/LazyCut
+Reviewed history through v1.8.8, commit 7dcbf44c786b9a9c53815fb4bbcad7948fd00441.
+Sub-episode filename parsing adapted from v1.8.7 (f3913ef), authored by Kirota233.
+Local draft pixel-grid detection adapted from the same v1.8.7 implementation on 2026-11-20; coordinate reuse, visual validation and original export safeguards are integrated locally.
+Single-pass scan, process filtering, native drag capture and floating list behavior were adapted to this project's existing implementation.
+The inspected repository contains no standalone LICENSE file; no MIT license assertion is made for these fork-specific changes.
+
 桌面角色仅保留原项目整理的 106 段 WebM 动画，安装在 resources/client/companion-animations。
 动画显示与自言自语气泡由 XM剪辑台 C# + WebView2 实现；未分发原桌宠运行程序及其聊天、识屏和更新模块。
 动画来源：MerZlin/dsh-pet-indesktop v4.3.4 (MIT), commit 5d56d29。

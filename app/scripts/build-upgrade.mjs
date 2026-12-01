@@ -17,8 +17,8 @@ function replaceOnce(before, after) {
 const start = code.indexOf('function b3('), end = code.indexOf('function M3(', start);
 if (start < 0 || end < 0) throw new Error('Unsupported baseline: Music component not found.');
 code = code.slice(0, start) + compiled + '\nfunction b3({providers:U,onGoProviders:Q}){return i.createElement(BOSMusicUpgrade.MusicStudio,{providers:U,onGoProviders:Q})}\n' + code.slice(end);
-replaceOnce('function A3(){', 'function A3(){const bosGlobalTheme=BOSMusicUpgrade.useGlobalTheme();');
-replaceOnce('[Nl,_l]=i.useState(!1);i.useEffect', '[Nl,_l]=i.useState(!1);const bosAutomation=BOSMusicUpgrade.useScriptAutomation(x);BOSMusicUpgrade.useLocalProvider(v);BOSMusicUpgrade.useInterfaceMotion(d);i.useEffect');
+replaceOnce('function A3(){', 'function A3(){const bosGlobalTheme=BOSMusicUpgrade.useGlobalTheme(),bosFloating=new URLSearchParams(location.search).get("floating")==="jianying";');
+replaceOnce('[Nl,_l]=i.useState(!1);i.useEffect', '[Nl,_l]=i.useState(!1);const T=BOSMusicUpgrade.useViewScroll(d,setRoute),bosAutomation=BOSMusicUpgrade.useScriptAutomation(x);BOSMusicUpgrade.useLocalProvider(v);BOSMusicUpgrade.useInterfaceMotion(d);i.useEffect');
 replaceOnce('d==="providers"&&s.jsxs("section",{className:"provider-stack"', 'd==="providers"&&s.jsx(BOSMusicUpgrade.GlobalThemePicker,{}),d==="providers"&&s.jsx(BOSMusicUpgrade.UsageGuide,{}),d==="providers"&&s.jsxs("section",{className:"provider-stack"');
 replaceOnce('d==="workspace"&&s.jsx(z3,{models:Zl,onNavigate:T})', 'd==="workspace"&&s.jsx(z3,{models:Zl,onNavigate:T,providers:x,automation:bosAutomation})');
 // Lazy icon wrappers resolve after the upgrade bundle initializes; the baseline
@@ -43,8 +43,8 @@ replaceOnce('d==="providers"&&s.jsx(BOSMusicUpgrade.GlobalThemePicker,{})', 'd==
 replaceOnce('workspace:{eyebrow:"工作空间"', 'webai:{eyebrow:"国内 AI",title:"官方网页，直接使用。",description:"内嵌 DeepSeek、豆包、千问与 Kimi，使用自己的账号登录，无需配置 API。"},jianying:{eyebrow:"JianYing-Ai-Pro",title:"剪映自动化工作台",description:"批量导出、字幕工程与智能命名，复用已配置的 AI 连接。"},watermark:{eyebrow:"加样片水印",title:"让样片，带上你的标记。",description:"选择视频，批量叠加样片水印。处理在本机完成，支持离线使用。"},localai:{eyebrow:"本地部署",title:"本地 AI 模型",description:"检测本机配置，下载免费的千问或 DeepSeek 本地模型。"},workspace:{eyebrow:"工作空间"');
 replaceOnce('d==="workspace"&&s.jsx(z3,{models:Zl,onNavigate:T,providers:x,automation:bosAutomation})', 'd==="workspace"&&s.jsx(z3,{models:Zl,onNavigate:T,providers:x,automation:bosAutomation}),s.jsx(BOSMusicUpgrade.JianyingStudio,{active:d==="jianying"||d==="watermark",providers:x,onNavigate:T}),s.jsx(BOSMusicUpgrade.WebAIStudio,{active:d==="webai",providers:x,automation:bosAutomation,onNavigate:T}),s.jsx(BOSMusicUpgrade.BatchAnalysis,{active:d==="batch",providers:x,onNavigate:T})');
 replaceOnce('className:`app-shell ${d==="chat"?"chat-open":""}`', 'className:`app-shell ${d==="chat"?"chat-open":d==="music"?"music-open":d==="webai"?"webai-open":""}`,"data-bos-theme":bosGlobalTheme');
-replaceOnce('const[d,T]=i.useState("providers")', 'const[d,T]=i.useState(new URLSearchParams(location.search).get("floating")==="jianying"?"jianying":"batch")');
-replaceOnce('className:`app-shell ${d==="chat"?"chat-open":d==="music"?"music-open":d==="webai"?"webai-open":""}`,"data-bos-theme":bosGlobalTheme', 'className:`app-shell ${new URLSearchParams(location.search).get("floating")==="jianying"?"xm-floating":""} ${d==="chat"?"chat-open":d==="music"?"music-open":d==="webai"?"webai-open":""}`,"data-bos-theme":bosGlobalTheme');
+replaceOnce('const[d,T]=i.useState("providers")', 'const[d,setRoute]=i.useState(bosFloating?"jianying":"batch")');
+replaceOnce('className:`app-shell ${d==="chat"?"chat-open":d==="music"?"music-open":d==="webai"?"webai-open":""}`,"data-bos-theme":bosGlobalTheme', 'className:`app-shell ${bosFloating?"xm-floating":""} ${d==="chat"?"chat-open":d==="music"?"music-open":d==="webai"?"webai-open":""}`,"data-bos-theme":bosGlobalTheme');
 replaceOnce('children:[s.jsxs("aside",{className:"sidebar"', 'children:[s.jsx(BOSMusicUpgrade.TitleBar,{onNavigate:T}),s.jsxs("aside",{className:"sidebar"');
 replaceOnce('function z3({models:d,onNavigate:T})', 'function BOSOriginalWorkspace({models:d,onNavigate:T})');
 replaceOnce('Ys.createRoot(document.getElementById("root"))', 'function z3(props){return i.createElement("section",{className:"bos-workspace"},i.createElement(BOSMusicUpgrade.ScriptAutomation,props))}\nYs.createRoot(document.getElementById("root"))');
@@ -52,10 +52,11 @@ const legacyWorkspaceStart = code.indexOf('function BOSOriginalWorkspace(');
 const legacyWorkspaceEnd = code.indexOf('function z3(props)', legacyWorkspaceStart);
 if (legacyWorkspaceStart < 0 || legacyWorkspaceEnd < 0) throw new Error('Legacy workspace removal location changed.');
 code = code.slice(0, legacyWorkspaceStart) + code.slice(legacyWorkspaceEnd);
+replaceOnce('d==="workspace"&&s.jsx(z3,{models:Zl,onNavigate:T,providers:x,automation:bosAutomation})', 's.jsx(BOSMusicUpgrade.WorkspacePage,{active:d==="workspace",onNavigate:T,providers:x,automation:bosAutomation})');
 replaceOnce('最近使用的模型、对话和音乐创作都在这里继续。', '从剧本到配乐，管理批量创作与剪映素材。');
 replaceOnce(',s.jsx("span",{className:"status-spacer"})," ",s.jsx("span",{children:"配置保存在本机浏览器，请求转发至你填写的服务地址"})', '');
 code = code.replace('if(!w.preview)throw new Error', 'if(!w.preview&&!w.ok)throw new Error');
-code = code.replace('title:"让灵感发出声音",description:"选择已接入的音乐生成模型，描述你想听到的场景与情绪，直接通过中转站发起创作。"', 'title:"让灵感，自成旋律。",description:"从一种风格，到一首完整的作品。定制声音的质感，编排音乐的起承转合。"');
+replaceOnce('title:"让灵感发出声音",description:"选择已接入的音乐生成模型，描述你想听到的场景与情绪，直接通过中转站发起创作。"', 'title:"让灵感，自成旋律。",description:"从一种风格，到一首完整的作品。定制声音的质感，编排音乐的起承转合。"');
 replaceOnce(
   '{value:"gemini",label:"Gemini Generative"},{value:"custom",label:"自定义（OpenAI 兼容）"}],v3={openai:[],anthropic:[],gemini:[],custom:[]}',
   '{value:"gemini",label:"Gemini AI Studio（官方免填地址）"},{value:"deepseek",label:"DeepSeek 官方 API（免填地址）"},{value:"qwen",label:"千问官方 API（北京）"},{value:"deepseek-relay",label:"DeepSeek 中转 API（自填地址）"},{value:"ollama",label:"本地千问 / DeepSeek（无需密钥）"},{value:"custom",label:"自定义（OpenAI 兼容）"},{value:"suno",label:"Suno 异步音乐"}],v3={openai:[],anthropic:[],gemini:["gemini-3.5-flash","gemini-3.5-flash-lite","gemini-3.8-flash","gemini-3.8-flash-lite"],deepseek:["deepseek-flash","deepseek-v4-pro"],qwen:["qwen-plus","qwen-flash","qwen-turbo","qwen-max"],"deepseek-relay":["deepseek-chat","deepseek-reasoner"],ollama:["deepseek-r1:7b","deepseek-r1:14b"],custom:[],suno:[]}'
@@ -115,6 +116,8 @@ replaceProvider('s.jsxs("label",{children:["API 密钥",s.jsx("input",{required:
 replaceProvider('children:["模型 ID",s.jsx("input",{required:!0', 'children:["模型 ID",s.jsx("input",{required:!["gemini","deepseek","qwen","ollama"].includes(U)');
 replaceProvider('U==="gemini"?"例如：gemini-2.5-flash":"例如：gpt-4.1 或 chirp-v4"', 'U==="gemini"?"例如：gemini-2.5-flash":U==="qwen"?"留空使用 qwen-plus":"例如：gpt-4.1 或 chirp-v4"');
 replaceProvider('密钥明文保存在此浏览器；请求会转发到你填写的服务地址。', '密钥明文保存在本机浏览器；官方 API 协议固定直连官方地址，其他协议会转发到你填写的服务地址。');
+replaceProvider('const Nl=q=>', 'const modelMenuRef=BOSMusicUpgrade.useModelMenuDismiss(Q,Y);const Nl=q=>');
+replaceProvider('className:"model-picker-wrap",children:', 'className:"model-picker-wrap",ref:modelMenuRef,children:');
 code = code.slice(0, providerStart) + providerUi + code.slice(providerEnd);
 replaceOnce(",s.jsx(\"div\",{className:\"brand-kicker\",children:\"聚合多元模型 · 创作无限可能\"})", "");
 replaceOnce("s.jsxs(\"div\",{className:\"sidebar-foot\",children:[s.jsx(\"div\",{className:\"side-rule\"}),s.jsx(\"p\",{children:\"多重协议 · 一站接入\"}),s.jsxs(\"p\",{className:\"muted\",children:[\"让全球的模型能力\",s.jsx(\"br\",{}),\"为你的创意所用。\"]}),s.jsxs(\"div\",{className:\"local-mode\",children:[s.jsx(\"span\",{className:\"status-dot\"}),\" 本机 API 代理\"]})]})", "s.jsx(\"div\",{className:\"sidebar-foot\",children:s.jsx(\"p\",{className:\"sidebar-author\",children:\"作者：小马\"})})");
@@ -124,7 +127,7 @@ fs.writeFileSync(path.join(root, 'dist/client/assets/music-studio.js'), code);
 const railStart = code.indexOf('s.jsxs("aside",{className:"inspiration-rail"');
 const railEnd = code.indexOf(',R&&s.jsx(S3', railStart);
 if (railStart < 0 || railEnd < 0) throw new Error('Right sidebar patch location changed.');
-code = code.slice(0, railStart) + 's.jsx(BOSMusicUpgrade.QuickRail,{}),s.jsx(BOSMusicUpgrade.SidebarResizer,{})' + code.slice(railEnd);
+code = code.slice(0, railStart) + 's.jsx(BOSMusicUpgrade.QuickRail,{}),!bosFloating&&s.jsx(BOSMusicUpgrade.SidebarResizer,{})' + code.slice(railEnd);
 fs.writeFileSync(path.join(root, 'dist/client/assets/music-studio.js'), code);
 const css = [fs.readFileSync(path.join(original, cssName), 'utf8'), fs.readFileSync(path.join(root, 'src/music-studio.css'), 'utf8'), fs.readFileSync(path.join(root, 'src/global-themes.css'), 'utf8'), fs.readFileSync(path.join(root, 'src/script-automation.css'), 'utf8'), fs.readFileSync(path.join(root, 'src/batch-analysis.css'), 'utf8'), fs.readFileSync(path.join(root, 'src/watermark-studio.css'), 'utf8'), fs.readFileSync(path.join(root, 'src/release-140.css'), 'utf8'), fs.readFileSync(path.join(root, 'src/companion-settings.css'), 'utf8'), fs.readFileSync(path.join(root, 'src/local-models.css'), 'utf8')].join('\n');
 fs.writeFileSync(path.join(root, 'dist/client/assets/music-studio.css'), css + '\n' + fs.readFileSync(path.join(root, 'src/voice-studio.css'), 'utf8'));

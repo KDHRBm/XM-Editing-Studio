@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Diagnostics;
@@ -45,11 +46,22 @@ namespace XM.Native {
             }
         }
         public static int Main(string[] args) {
-            if (args.Length == 1 && args[0] == "serve") { Thread.Sleep(15000); return 0; }
+            if (args.Length == 1 && args[0] == "serve") {
+                var listener = new TcpListener(IPAddress.Loopback, new Uri("http://" + Environment.GetEnvironmentVariable("OLLAMA_HOST")).Port);
+                listener.Start();
+                try { Thread.Sleep(15000); } finally { listener.Stop(); }
+                return 0;
+            }
             string root = Path.Combine(Path.GetTempPath(), "xm-amd-test-" + Guid.NewGuid().ToString("N"));
+            StudioHost host = null;
             try {
                 var fake = new FakeOllama { Models = "[{\"name\":\"qwen3.5:4b\",\"size\":5000000000,\"size_vram\":3500000000}]" };
-                var host = new StudioHost { DataDir = root, http = new HttpClient(fake), localHardware = J.Obj("gpuName", "AMD Radeon RX 6800", "hasAmd", true, "vramGB", 16, "ramGB", 32) };
+                host = new StudioHost { DataDir = root, http = new HttpClient(fake), localHardware = J.Obj("gpuName", "AMD Radeon RX 6800", "hasAmd", true, "vramGB", 16, "ramGB", 32) };
+                host.localModelHttp.Dispose();
+                host.localModelHttp = new HttpClient(fake, false);
+                Directory.CreateDirectory(host.LocalRuntime);
+                File.Copy(System.Reflection.Assembly.GetExecutingAssembly().Location, host.LocalOllamaExe);
+                host.StartLocalModelServer().GetAwaiter().GetResult();
                 object state = host.LocalModelStatus().GetAwaiter().GetResult();
                 object acceleration = J.Get(state, "acceleration");
                 Check(acceleration != null, "Missing real GPU residency status: service running is not proof of AMD acceleration.");
@@ -92,6 +104,7 @@ namespace XM.Native {
                 rejected = false;
                 try { host.LocalModelAction("upgrade-runtime", "").GetAwaiter().GetResult(); } catch { rejected = true; }
                 Check(rejected, "Runtime updates must not stop an active model service.");
+                host.StopLocalModelServer().GetAwaiter().GetResult();
                 fake.Running = false;
                 Directory.CreateDirectory(host.LocalModelsPath);
                 File.WriteAllText(Path.Combine(host.LocalModelsPath, "keep-model"), "downloaded weights");
@@ -120,6 +133,8 @@ namespace XM.Native {
                 Check(File.ReadAllText(Path.Combine(host.LocalModelsPath, "keep-model")) == "downloaded weights", "Runtime update must preserve model weights.");
                 Check(Directory.GetDirectories(host.LocalModelRoot, "runtime-backup-*").Any(p => File.ReadAllText(Path.Combine(p, "ollama.exe")) == "old runtime"), "Runtime update must keep a recoverable backup.");
                 var fresh = new StudioHost { DataDir = Path.Combine(root, "fresh"), http = host.http, localHardware = host.localHardware };
+                fresh.localModelHttp.Dispose();
+                fresh.localModelHttp = new HttpClient(fake, false);
                 fake.BadDigest = true; int before = fake.RuntimeRequests; string failure = "";
                 try { fresh.LocalModelAction("pull", "qwen3.5:4b").GetAwaiter().GetResult(); } catch (Exception error) { failure = error.Message; }
                 Check(fake.RuntimeRequests == before + 1, "Fresh Qwen deployment must automatically request the runtime.");
@@ -143,7 +158,7 @@ namespace XM.Native {
                     object deployed = fresh.LocalModelAction("pull", "qwen3.5:4b").GetAwaiter().GetResult();
                     Check(fake.Downloaded && J.Bool(deployed, "runtimeInstalled") && J.Bool(deployed, "running"), "Fresh deployment must install, start and download in one action.");
                     Check(J.Arr(J.Get(deployed, "models")).Any(item => Convert.ToString(item) == "qwen3.5:4b"), "Completed Qwen must be reported for automatic provider registration.");
-                } finally { fresh.StopLocalModelServer().GetAwaiter().GetResult(); }
+                } finally { fresh.StopLocalModelServer().GetAwaiter().GetResult(); fresh.localModelHttp.Dispose(); }
                 Console.WriteLine("PASS: fresh Qwen deployment installs prerequisites and rejects unverified downloads.");
                 Console.WriteLine("PASS: stopped-only upgrade, checksum failure recovery and model preservation.");
                 Console.WriteLine("PASS: AMD Vulkan, NVIDIA auto, explicit CPU, persisted GPU selection and restart state.");
@@ -151,6 +166,7 @@ namespace XM.Native {
                 return 0;
             } catch (Exception error) { Console.Error.WriteLine(error.Message); return 1; }
             finally {
+                if (host != null) { host.StopLocalModels(); host.localModelHttp.Dispose(); host.http.Dispose(); }
                 string tempRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
                 if (!Path.GetFullPath(root).StartsWith(tempRoot + "xm-amd-test-", StringComparison.OrdinalIgnoreCase)) throw new Exception("Fixture cleanup escaped temp folder");
                 for (int attempt = 0; Directory.Exists(root); attempt++) {

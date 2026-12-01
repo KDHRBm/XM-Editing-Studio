@@ -41,14 +41,23 @@ export function createWebAnalysis({ driver, notify, copy, now = Date.now, delay 
   async function ask(task, messages, stage) {
     check(task);
     const token = uuid(), prompt = webTaskPrompt(messages, token);
-    const requiresPaste = task.manualOnly || task.manualWeb && /^(批量匹配|联合补充与纠正)/.test(stage);
+    const requiresPaste = task.manualOnly || task.manualWeb && /^(批量匹配|联合补充与纠正|顺延匹配)/.test(stage);
     update({ stage, token, prompt, manualResult: null, manualMode: false, requiresPaste, message: task.manualOnly ? `请复制当前任务，在 ${webAIProvider(task.provider).name} 官网粘贴并发送，再将完整回答粘贴回此处导入。` : task.provider === 'dsh' ? '正在准备公司 DSH；请完成飞书登录，进入工作区后自动继续。' : '正在准备网页，请在官网完成登录。' });
     let filled = false, attempted = false, stable = '', stableCount = 0;
-    const deadline = now() + (task.manualWeb || task.manualOnly ? 60 : 8) * 60 * 1000;
-    while (now() < deadline) {
+    let deadline = now() + (task.manualWeb || task.manualOnly ? 60 : 8) * 60 * 1000;
+    let lastPollAt = now(), wasHidden = false;
+    while (true) {
       check(task);
+      const hidden = !driver.visible(task.provider);
+      if (wasHidden && !task.manualOnly && !task.manualWeb) deadline += Math.max(0, now() - lastPollAt);
+      lastPollAt = now(); wasHidden = hidden;
+      if (now() >= deadline) break;
       if (task.manualResult) return task.manualResult;
       if (task.manualOnly) { await delay(1500); continue; }
+      if (hidden) {
+        update({ message: '分析网页已隐藏；返回「国内 AI」后继续读取回答和自动输入。' });
+        await delay(1500); continue;
+      }
       if (task.manualMode) attempted = true;
       if (driver.visible(task.provider)) {
         try {
@@ -104,7 +113,11 @@ export function createWebAnalysis({ driver, notify, copy, now = Date.now, delay 
       webAIProvider(request.provider);
       const task = { id: request.id, provider: request.provider, manualWeb: request.provider === 'deepseek' && request.manualWeb === true, manualOnly: webAIProvider(request.provider).manualOnly === true, cancelled: false };
       current = task;
-      try { return await analyzeWithWeb(request.purpose, request.input, (messages, stage) => ask(task, messages, stage), { companyDsh: task.provider === 'dsh' }); }
+      try {
+        const result = await analyzeWithWeb(request.purpose, request.input, (messages, stage) => ask(task, messages, stage), { companyDsh: task.provider === 'dsh' });
+        check(task);
+        return result;
+      }
       catch (error) { throw new Error((error.message || '网页分析失败。').replaceAll('Gemini', webAIProvider(task.provider).name)); }
       finally { if (current === task) { current = null; notify(null); } }
     },

@@ -25,7 +25,7 @@ internal sealed partial class JianYingEngine
             _recordingError = ""; _notice = "";
             _recordingProgress = new Dictionary<string, object> {
                 { "id", Guid.NewGuid().ToString("N") }, { "operation", "recording" },
-                { "mode", _exportMode }, { "total", _exportMode == "wait_close" ? 4 : 3 }
+                { "mode", _exportMode }, { "total", RecordingSteps(_exportMode).Length }
             };
             Send(new Dictionary<string, object> { { "event", "minimize" } });
             SyncRecordingProgress("preparing");
@@ -35,7 +35,7 @@ internal sealed partial class JianYingEngine
     private void SyncRecordingProgress(string stage = "recording")
     {
         if (_recState == null || _recordingProgress == null) return;
-        string[] steps = _exportMode == "wait_close" ? new[] { "export", "confirm", "close_btn", "draft_close" } : new[] { "export", "confirm", "popup_close" };
+        string[] steps = RecordingSteps(_exportMode);
         _recordingProgress["current"] = Array.IndexOf(steps, _recState) + 1;
         _recordingProgress["completed"] = steps.Count(key => _recordingCoords[key] != null);
         _recordingProgress["step"] = _recState;
@@ -74,7 +74,17 @@ internal sealed partial class JianYingEngine
                     if (point.X < 0 || point.Y < 0 || point.X >= resolution[0] || point.Y >= resolution[1]) throw new InvalidOperationException("请在主屏幕的剪映窗口录制坐标。");
                     ValidateRecordedStep(step, point, _recordingCoords);
                     int[] frame = _recordingWindow(point);
-                    string image = step == "popup_close" || step == "close_btn" || step == "draft_close" ? _captureButton(point) : null;
+                    string image = step == "popup_close" || step == "close_btn" || step == "clean_close_btn" || step == "draft_close" ? _captureButton(point) : null;
+                    if (step == SubtitleEyeOpen) image = RecordSubtitleEye(point, frame, null);
+                    if (step == "export_clean")
+                    {
+                        int[] open = _recordingCoords[SubtitleEyeOpen];
+                        System.Drawing.Rectangle workingArea = System.Windows.Forms.Screen.FromPoint(point).WorkingArea;
+                        System.Drawing.Point eye;
+                        if (!TryTranslateButtonPoint(SubtitleEyeOpen, new System.Drawing.Point(open[0], open[1]), _recordingFrames[SubtitleEyeOpen], frame, workingArea, out eye))
+                            throw new InvalidOperationException("录制睁眼后剪映窗口大小或缩放已变化，请恢复窗口。");
+                        _recordingImages[SubtitleEyeClosed] = RecordSubtitleEye(eye, frame, _recordingImages[SubtitleEyeOpen]);
+                    }
                     int[] color = step == "popup_close" ? GetPixelRgb(point.X, point.Y) : null;
                     _recordingCoords[step] = new[] { point.X, point.Y };
                     _recordingFrames[step] = frame;
@@ -122,7 +132,8 @@ internal sealed partial class JianYingEngine
         {
             _exportProgress["current"] = current; _exportProgress["draftName"] = name;
             if (completed) _exportProgress["completed"] = current;
-            string verb = completed ? (Convert.ToString(_exportProgress["mode"]) == "return_home" ? "已提交后台导出" : "已完成导出") : "正在处理";
+            string mode = Convert.ToString(_exportProgress["mode"]);
+            string verb = completed ? (mode == "dual_subtitle" ? "成片完成、无字幕版已提交" : mode == "dual_wait_close" ? "两版均已完成" : mode == "return_home" ? "已提交后台导出" : "已完成导出") : "正在处理";
             EmitProgress(_exportProgress, "export-progress", "running", string.Format("{0} {1}/{2}：{3} · F10 结束运行", verb, current, _exportProgress["total"], name));
         }
     }
@@ -134,8 +145,8 @@ internal sealed partial class JianYingEngine
             if (_exportProgress == null) return;
             string count = _exportProgress["completed"] + "/" + _exportProgress["total"];
             bool cancelled = error is OperationCanceledException;
-            string message = error == null ? (mode == "return_home" ? "已提交 " + count + " 个草稿，剪映正在后台导出" : "导出完成，共 " + count + " 个草稿") :
-                cancelled ? (_lastStopSource == "F10" ? "已按 F10 结束运行" : "导出运行已结束") + "，" + (mode == "return_home" ? "已提交 " : "已完成 ") + count + " 个草稿" + (mode == "return_home" ? "；已提交的任务仍由剪映处理" : "") :
+            string message = error == null ? (mode == "dual_subtitle" ? "双版任务已提交 " + count + " 个草稿：成片已完成，无字幕版正在后台导出，字幕轨道保持隐藏" : mode == "dual_wait_close" ? "两版导出均已完成，共 " + count + " 个草稿，已关闭草稿并返回首页，字幕轨道保持隐藏" : mode == "return_home" ? "已提交 " + count + " 个草稿，剪映正在后台导出" : "导出完成，共 " + count + " 个草稿") :
+                cancelled ? (_lastStopSource == "F10" ? "已按 F10 结束运行" : "导出运行已结束") + "，" + (mode == "return_home" || mode == "dual_subtitle" ? "已提交 " : "已完成 ") + count + " 个草稿" + (mode == "return_home" || mode == "dual_subtitle" ? "；已提交的任务仍由剪映处理" : "") :
                 "导出已停止（" + count + "）：" + error.Message;
             _notice = message; _status = message; Log(message);
             EmitProgress(_exportProgress, "export-progress", error == null ? "complete" : cancelled ? "cancelled" : "error", message);

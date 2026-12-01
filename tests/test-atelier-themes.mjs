@@ -8,9 +8,9 @@ function luminance(hex) {
     .reduce((sum, value, index) => sum + value * [0.2126, 0.7152, 0.0722][index], 0);
 }
 
-test('all 50 style themes have unique IDs and readable accent colors', () => {
-  assert.equal(ATELIER_THEMES.length, 50);
-  assert.equal(new Set(ATELIER_THEMES.map(theme => theme.id)).size, 50);
+test('all style themes have unique IDs and readable accent colors', () => {
+  assert.equal(ATELIER_THEMES.length, 51);
+  assert.equal(new Set(ATELIER_THEMES.map(theme => theme.id)).size, ATELIER_THEMES.length);
   for (const theme of ATELIER_THEMES) {
     const tokens = paletteVars(theme);
     assert.equal(tokens['--ui-bg'], theme.bg);

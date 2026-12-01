@@ -56,15 +56,63 @@ test('subtitle punctuation survives line breaks, including a trailing comma', ()
 
 const saved = new Map();
 globalThis.localStorage = { getItem: key => saved.get(key) || null, setItem: (key, value) => saved.set(key, value), removeItem: key => saved.delete(key) };
-globalThis.i = { createElement: (type, props, ...children) => typeof type === 'function' ? type({ ...(props || {}), children }) : ({ type, props: props || {}, children }), useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}], useEffect: () => {}, useMemo: fn => fn(), useRef: value => ({ current: value }), useSyncExternalStore: (_subscribe, snapshot) => snapshot() };
+globalThis.i = { useDeferredValue: value => value, createElement: (type, props, ...children) => typeof type === 'function' ? type({ ...(props || {}), children }) : ({ type, props: props || {}, children }), useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}], useEffect: () => {}, useMemo: fn => fn(), useRef: value => ({ current: value }), useSyncExternalStore: (_subscribe, snapshot) => snapshot() };
 const compiled = await build({ entryPoints: ['app/src/upgrade.jsx'], bundle: true, write: false, platform: 'browser', format: 'esm', jsxFactory: 'i.createElement', jsxFragment: 'i.Fragment' });
 const ui = await import('data:text/javascript;base64,' + Buffer.from(compiled.outputFiles[0].text).toString('base64'));
 function nodes(tree, predicate) { if (!tree || typeof tree !== 'object') return []; return [...(predicate(tree) ? [tree] : []), ...(tree.children || []).flat(Infinity).flatMap(child => nodes(child, predicate))]; }
 const textOf = tree => (tree?.children || []).flat(Infinity).map(child => typeof child === 'object' ? textOf(child) : child ?? '').join('');
-test('sixth page exposes four separately collapsible panels and reuses existing provider choices', () => {
+
+test('mode selection is not overwritten by an older status poll', async () => {
+  const previousHooks = globalThis.i, previousApi = globalThis.blackObsidian;
+  const slots = [], effects = []; let slot = 0, resolvePoll;
+  const status = { queue: [], plan: [], logs: [], templates: [], waits: {}, ready: true, busy: false, mode: 'wait_close' };
+  globalThis.i = {
+    ...previousHooks,
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useState: initial => { const index = slot++; if (!(index in slots)) slots[index] = typeof initial === 'function' ? initial() : initial; return [slots[index], value => { slots[index] = typeof value === 'function' ? value(slots[index]) : value; }]; },
+    useRef: initial => { const index = slot++; return slots[index] ||= { current: initial }; },
+    useEffect: fn => effects.push(fn),
+  };
+  globalThis.blackObsidian = { jianyingAction: action => action === 'status' ? new Promise(resolve => { resolvePoll = resolve; }) : Promise.resolve(status) };
+  const render = () => { slot = 0; return ui.JianyingStudio({ active: true, providers: [], onNavigate: () => {} }); };
+  let cleanup;
+  try {
+    let tree = render();
+    cleanup = effects.find(fn => fn.toString().includes('"status"'))();
+    await nodes(tree, node => node.props?.['aria-label'] === '导出模式')[0].props.onChange({ target: { value: 'wait_close' } });
+    resolvePoll({ ...status, mode: 'return_home' });
+    await new Promise(resolve => setImmediate(resolve));
+    tree = render();
+    assert.equal(nodes(tree, node => node.props?.['aria-label'] === '导出模式')[0].props.value, 'wait_close');
+  } finally { cleanup?.(); globalThis.i = previousHooks; globalThis.blackObsidian = previousApi; }
+});
+
+test('failed row resumes its own checkpoint and retry count changes are saved', async () => {
+  const previousHooks = globalThis.i, previousApi = globalThis.blackObsidian;
+  const calls = [];
+  const state = { queue: [{name:'已完成',st:'完成'}, {name:'第21集',st:'失败'}], plan:[], logs:[], templates:[], waits:{}, ready:true, busy:false, retryCount:2, retryIndex:1 };
+  globalThis.i = { ...previousHooks, useState: initial => {
+    const value = typeof initial === 'function' ? initial() : initial;
+    return [value?.status === '正在准备本地引擎…' ? state : value, () => {}];
+  }};
+  globalThis.blackObsidian = { jianyingAction: async (action,args) => {calls.push({action,args}); return state;} };
+  try {
+    const tree = ui.JianyingStudio({ active:true, providers:[], onNavigate:()=>{} });
+    const retry = nodes(tree, node => node.type === 'button' && textOf(node) === '尝试重试');
+    assert.equal(retry.length,1);
+    retry[0].props.onClick();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(calls[0],{action:'export',args:{index:1,retry:true}});
+    const control = nodes(tree,node=>node.props?.['aria-label']==='失败自动重试次数')[0];
+    assert.equal(control.props.value,2);
+    await control.props.onChange({target:{value:'0'}});
+    assert.deepEqual(calls[1],{action:'settings',args:{retryCount:0}});
+  } finally {globalThis.i=previousHooks;globalThis.blackObsidian=previousApi;}
+});
+test('sixth page exposes five separately collapsible panels and reuses existing provider choices', () => {
   const tree = ui.JianyingStudio({ active: true, providers: [{ id: 'existing', name: '已有连接', protocol: 'openai', models: ['gemini-test'], apiKey: 'hidden-key' }], onNavigate: () => {} });
   const toggles = nodes(tree, node => node.type === 'button' && node.props['aria-controls']?.startsWith('jy-'));
-  assert.equal(toggles.length, 4); assert.equal(new Set(toggles.map(item => item.props['aria-controls'])).size, 4);
+  assert.equal(toggles.length, 5); assert.equal(new Set(toggles.map(item => item.props['aria-controls'])).size, 5);
   assert.match(textOf(tree), /已有连接/); assert.doesNotMatch(textOf(tree), /hidden-key/);
   const exportPanel = nodes(tree, node => node.props.id === 'jy-export')[0];
   const connections = nodes(tree, node => node.props.id === 'jy-settings')[0];
@@ -75,13 +123,29 @@ test('sixth page exposes four separately collapsible panels and reuses existing 
   const optionsToggle = nodes(exportPanel, node => node.props['aria-controls'] === 'bos-jy-export-options-body')[0];
   assert.equal(optionsToggle.props['aria-expanded'], true);
 });
-test('four top stage cards select their own Jianying section and persist the choice', () => {
+
+test('startup and partial engine replies keep the tool page usable', () => {
+  const hooks = globalThis.i;
+  try {
+    for (const reply of [null, {}, { queue:null, plan:null, templates:null, logs:null, waits:null, resolution:{} }]) {
+      globalThis.i = { ...hooks, useState: initial => {
+        const value = typeof initial === 'function' ? initial() : initial;
+        return [value?.status === '正在准备本地引擎…' ? reply : value, () => {}];
+      } };
+      const tree = ui.JianyingStudio({active:true, providers:[null,{id:'loading',models:null}],onNavigate:()=>{}});
+      assert.match(textOf(tree), /批量导出/);
+      assert.equal(nodes(tree,node=>node.props?.['aria-label']==='导出模式')[0].props.disabled,true);
+      assert.equal(nodes(tree,node=>node.props?.role==='tab' && node.props.className?.includes('bos-stage-tab')).length,5);
+    }
+  } finally { globalThis.i=hooks; }
+});
+test('five top stage cards select their own Jianying section and persist the choice', () => {
   globalThis.document = { querySelector: () => null };
   const tree = ui.JianyingStudio({ active: true, providers: [], onNavigate: () => {} });
   const tabs = nodes(tree, node => node.type === 'button' && node.props.role === 'tab' && node.props.className?.includes('bos-stage-tab'));
-  assert.equal(tabs.length, 4);
-  for (const [index, stage] of ['export', 'subtitles', 'rename', 'watermark'].entries()) {
-    assert.match(textOf(tabs[index]), new RegExp(['批量导出', '字幕工程', '批量改名', '样片水印'][index]));
+  assert.equal(tabs.length, 5);
+  for (const [index, stage] of ['export', 'subtitles', 'rename', 'watermark', 'video-repair'].entries()) {
+    assert.match(textOf(tabs[index]), new RegExp(['批量导出', '字幕工程', '批量改名', '样片水印', '视频修复'][index]));
     tabs[index].props.onClick();
     assert.equal(saved.get('xm.jianying.stage'), stage);
   }
@@ -137,6 +201,8 @@ test('pasting subtitle directories saves both paths immediately', async () => {
 });
 test('workspace removes music requirements and SRT restoration while preserving direct-copy fallback', () => {
   globalThis.window = { location: { origin: 'http://127.0.0.1:37651' } };
+  globalThis.i.useLayoutEffect = () => {};
+  globalThis.i.useCallback = fn => fn;
   const tree = ui.ScriptAutomation({ providers: [], automation: { queue: {}, jobs: [], running: false }, onNavigate: () => {} });
   assert.doesNotMatch(textOf(tree), /配乐要求|选择 SRT|下载标点还原/);
   assert.match(textOf(tree), /原工具方式/); assert.match(textOf(tree), /复制到剪映/);

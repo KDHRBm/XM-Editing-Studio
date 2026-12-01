@@ -19,18 +19,60 @@ namespace XM.Native {
         private readonly Dictionary<string, Tuple<string, long, long>> dragFiles = new Dictionary<string, Tuple<string, long, long>>();
         private readonly SemaphoreSlim libraryGate = new SemaphoreSlim(1, 1);
         private MusicLibraryLoader libraryLoader;
+        private Task libraryCacheOpening;
+        private string LibraryCachePath { get { return Path.Combine(DataDir, "music-library-index.json"); } }
         private void InitLibrary() {
             try { musicRoots = J.Arr(J.Get(J.Read(Path.Combine(DataDir, "music-library.json"), null), "directories")).OfType<string>().Where(Path.IsPathRooted).Distinct(StringComparer.OrdinalIgnoreCase).Take(20).ToList(); }
             catch (Exception error) { libraryCatalog["warning"] = error.Message; libraryCatalog["error"] = error.Message; }
             libraryLoader = new MusicLibraryLoader(ScanLibrary);
+            libraryCacheOpening = LoadLibraryCache();
             ObserveLibraryStartup();
         }
-        private async void ObserveLibraryStartup() { try { await libraryLoader.Get(); } catch (Exception error) { Log("music-library-startup " + error.Message); } }
-        private Task<object> ReadLibrary() { return libraryLoader.Get(); }
-        private Task<object> RefreshLibrary() { return libraryLoader.Refresh(); }
+        private async void ObserveLibraryStartup() { try { await libraryCacheOpening; await libraryLoader.Get(); } catch (Exception error) { Log("music-library-startup " + error.Message); } }
+        private async Task<object> ReadLibrary() {
+            await libraryCacheOpening;
+            if (J.Str(libraryCatalog, "revision").Length > 0 &&
+                musicRoots.SequenceEqual(J.Arr(J.Get(libraryCatalog, "directories")).Select(dir => J.Str(dir, "path")), StringComparer.OrdinalIgnoreCase)) return libraryCatalog;
+            return await libraryLoader.Get();
+        }
+        private async Task<object> RefreshLibrary() { await libraryCacheOpening; return await libraryLoader.Refresh(); }
+        private async Task WaitForLibraryScan() { await libraryCacheOpening; await libraryLoader.Get(); }
+        private async Task LoadLibraryCache() {
+            if (musicRoots.Count == 0 || J.Str(libraryCatalog, "error").Length > 0) return;
+            var roots = musicRoots.ToArray();
+            try {
+                var cached = await Task.Run(() => {
+                    var file = new FileInfo(LibraryCachePath);
+                    if (!file.Exists || file.Length > 8 * 1024 * 1024) return null;
+                    var saved = J.Read(LibraryCachePath, null);
+                    if (J.Num(saved, "version") != 1 || !roots.SequenceEqual(J.Arr(J.Get(saved, "roots")).OfType<string>(), StringComparer.OrdinalIgnoreCase)) return null;
+                    var catalog = J.Map(J.Get(saved, "catalog"));
+                    var directories = J.Arr(J.Get(catalog, "directories"));
+                    var rows = J.Arr(J.Get(catalog, "tracks"));
+                    if (J.Str(catalog, "revision").Length != 64 || rows.Length > 5000 ||
+                        !roots.SequenceEqual(directories.Select(dir => J.Str(dir, "path")), StringComparer.OrdinalIgnoreCase)) return null;
+                    var byRoot = roots.ToDictionary(root => J.Hash(root.ToLowerInvariant()), StringComparer.Ordinal);
+                    var index = new Dictionary<string, Dictionary<string, object>>();
+                    foreach (var row in rows) {
+                        string root;
+                        string id = J.Str(row, "id"), relative = J.Str(row, "relativePath");
+                        if (!byRoot.TryGetValue(J.Str(row, "libraryId"), out root) || Path.IsPathRooted(relative) || !IsLibraryAudio(relative)) return null;
+                        var filename = J.Under(root, relative);
+                        if (id != J.Hash(filename.ToLowerInvariant()) || index.ContainsKey(id)) return null;
+                        var track = new Dictionary<string, object>(J.Map(row));
+                        track["filename"] = filename;
+                        track["root"] = root;
+                        index.Add(id, track);
+                    }
+                    catalog["warning"] = "正在后台更新音乐库，当前显示上次索引。";
+                    return Tuple.Create(catalog, index);
+                });
+                if (cached != null) { libraryCatalog = cached.Item1; tracks = cached.Item2; }
+            } catch (Exception error) { Log("music-library-index " + error.Message); }
+        }
         private void SaveLibrary() { J.Save(Path.Combine(DataDir, "music-library.json"), J.Obj("version", 1, "directories", musicRoots)); }
         private async Task<object> ConnectMusicFolders(IEnumerable<string> folders) {
-            await ReadLibrary();
+            await WaitForLibraryScan();
             var next = MusicDirectories.Merge(musicRoots, folders);
             J.Save(Path.Combine(DataDir, "music-library.json"), J.Obj("version", 1, "directories", next));
             musicRoots = next;
@@ -40,7 +82,7 @@ namespace XM.Native {
             await libraryGate.WaitAsync();
             try {
                 var roots = musicRoots.ToArray();
-                var catalog = await Task.Run<object>(() => {
+                var result = await Task.Run(() => {
                     var index = new Dictionary<string, Dictionary<string, object>>(); var dirs = new List<object>(); var output = new List<object>(); int visited = 0, skipped = 0;
                     foreach (string root in roots) dirs.Add(J.Obj("id", J.Hash(root.ToLowerInvariant()), "path", root, "count", 0, "error", ""));
                     for (int pass = 0; pass < 2 && index.Count < 5000 && visited < 50000; pass++) {
@@ -50,18 +92,26 @@ namespace XM.Native {
                             ScanMusicRoot(roots[at], (Dictionary<string, object>)dirs[at], index, output, quota, visitLimit, ref visited, ref skipped);
                         }
                     }
-                    tracks = index; libraryCatalog = J.Obj("directories", dirs, "tracks", output, "scannedAt", J.Now(), "revision", J.Hash(J.Encode(output)), "error", J.Str(libraryCatalog, "error"), "warning", index.Count >= 5000 || visited >= 50000 ? "扫描达到范围限制；各文件夹的收录数量见下方，可连接更具体的目录。" : skipped > 0 ? skipped + " 个无法访问项目或链接已跳过。" : "");
-                    return libraryCatalog;
+                    var next = J.Obj("directories", dirs, "tracks", output, "scannedAt", J.Now(), "revision", J.Hash(J.Encode(output)), "error", J.Str(libraryCatalog, "error"), "warning", index.Count >= 5000 || visited >= 50000 ? "扫描达到范围限制；各文件夹的收录数量见下方，可连接更具体的目录。" : skipped > 0 ? skipped + " 个无法访问项目或链接已跳过。" : "");
+                    if (J.Str(next, "error").Length == 0 && dirs.All(dir => J.Str(dir, "error").Length == 0)) {
+                        try { J.Save(LibraryCachePath, J.Obj("version", 1, "roots", roots, "catalog", next)); }
+                        catch (Exception error) { Log("music-library-index " + error.Message); }
+                    }
+                    return Tuple.Create(next, index);
                 });
-                Emit("bos:music-library-changed", catalog);
-                if (PanelView != null) Emit("bos:music-library-changed", catalog, PanelView);
-                return catalog;
+                libraryCatalog = result.Item1; tracks = result.Item2;
+                Emit("bos:music-library-changed", libraryCatalog);
+                if (PanelView != null) Emit("bos:music-library-changed", libraryCatalog, PanelView);
+                return libraryCatalog;
             } finally { libraryGate.Release(); }
         }
         private static string MusicTitle(string file) {
             string title = Path.GetFileNameWithoutExtension(file).Trim();
             if (title.Length == 0) title = Path.GetFileName(file);
             return title.Substring(0, Math.Min(title.Length, 240));
+        }
+        private static bool IsLibraryAudio(string file) {
+            return Regex.IsMatch(file, @"\.(mp3|wav|flac|m4a|aac|ogg|opus|webm)$", RegexOptions.IgnoreCase);
         }
         private static void ScanMusicRoot(string root, Dictionary<string, object> info, Dictionary<string, Dictionary<string, object>> index, List<object> output, int quota, int visitLimit, ref int visited, ref int skipped) {
             int count = (int)info["count"];
@@ -79,7 +129,7 @@ namespace XM.Native {
                         try {
                             var attrs = File.GetAttributes(file); if ((attrs & FileAttributes.ReparsePoint) != 0) { skipped++; continue; }
                             if ((attrs & FileAttributes.Directory) != 0) { if (dir.Item2 < 12) stack.Enqueue(Tuple.Create(file, dir.Item2 + 1)); continue; }
-                            if (!Regex.IsMatch(file, @"\.(mp3|wav|flac|m4a|aac|ogg|opus|webm)$", RegexOptions.IgnoreCase)) continue;
+                            if (!IsLibraryAudio(file)) continue;
                             string id = J.Hash(Path.GetFullPath(file).ToLowerInvariant()); if (index.ContainsKey(id)) continue;
                             var stat = new FileInfo(file); var track = J.Obj("id", id, "libraryId", libraryId, "title", MusicTitle(file), "relativePath", file.Substring(root.TrimEnd('\\').Length + 1), "size", stat.Length, "modifiedAt", (long)(stat.LastWriteTimeUtc - new DateTime(1970, 1, 1)).TotalMilliseconds);
                             output.Add(new Dictionary<string, object>(track)); track["filename"] = file; track["root"] = root; index[id] = track; count++;
@@ -90,7 +140,7 @@ namespace XM.Native {
             } catch (Exception error) { info["error"] = "无法读取音乐文件夹：" + error.Message; }
         }
         private string ResolveTrack(string id) {
-            Dictionary<string, object> track; if (!tracks.TryGetValue(id, out track)) throw new Exception("音乐已移除或曲库尚未加载，请刷新。");
+            Dictionary<string, object> track; if (!tracks.TryGetValue(id, out track) || !musicRoots.Contains(J.Str(track, "root"), StringComparer.OrdinalIgnoreCase)) throw new Exception("音乐已移除或曲库尚未加载，请刷新。");
             string file = J.Str(track, "filename"); var stat = new FileInfo(file);
             ValidatePathChain(file);
             if (!stat.Exists || (stat.Attributes & FileAttributes.ReparsePoint) != 0 || stat.Length != (long)J.Num(track, "size") || (long)(stat.LastWriteTimeUtc - new DateTime(1970, 1, 1)).TotalMilliseconds != (long)J.Num(track, "modifiedAt")) throw new Exception("音乐文件已移动或更新，请刷新音乐库。");

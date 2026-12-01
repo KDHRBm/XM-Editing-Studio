@@ -28,11 +28,12 @@ namespace XM.Native {
             }
         }
         private async Task SendLocalModelOperation(string model, bool delete) {
+            if (!OwnsLocalModelListener()) throw new Exception("剪辑台的本地服务已断开，请重新启动后再试。");
             using (var cts = new CancellationTokenSource(60000))
             using (var request = new HttpRequestMessage(delete ? HttpMethod.Delete : HttpMethod.Post, LocalModelHost + (delete ? "/api/delete" : "/api/generate"))) {
                 object payload = delete ? J.Obj("model", model) : J.Obj("model", model, "keep_alive", 0, "stream", false);
                 request.Content = new StringContent(J.Encode(payload), Encoding.UTF8, "application/json");
-                using (var response = await http.SendAsync(request, cts.Token)) {
+                using (var response = await localModelHttp.SendAsync(request, cts.Token)) {
                     string text = await response.Content.ReadAsStringAsync();
                     if (!response.IsSuccessStatusCode) throw new Exception("模型操作失败（" + (int)response.StatusCode + "），请刷新状态后重试。");
                     if (!string.IsNullOrWhiteSpace(text)) {
@@ -55,10 +56,7 @@ namespace XM.Native {
                 BeginLocalModelMutation(); mutation = true;
                 var snapshot = await Task.Run(() => LocalModelInventory.Read(LocalModelsPath));
                 if (!J.Arr(J.Get(snapshot, "models")).Any(m => J.Str(m, "name") == model)) throw new Exception("模型已不存在或不属于当前安装目录，请刷新列表。");
-                // This refuses a foreign service on the same port. Only our server
-                // has the installation's OLLAMA_MODELS path and may delete its tags.
                 await StartLocalModelServer();
-                if (localModelServer == null || localModelServer.HasExited) throw new Exception("请先启动剪辑台自己的本地服务。");
                 if (action == "delete-model") {
                     object before = await LocalModelStatus();
                     if (J.Arr(J.Get(J.Get(before, "acceleration"), "models")).Any(m => J.Str(m, "name") == model)) await SendLocalModelOperation(model, false);

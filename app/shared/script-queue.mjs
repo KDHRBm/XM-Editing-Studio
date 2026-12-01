@@ -6,6 +6,7 @@ import { parseSegments } from './script-segments.mjs';
 import { segmentScoreInput, findSegmentJob } from './segment-shortcut.mjs';
 import { webAnalyzer } from './script-analyzers.mjs';
 import { musicBatchMetadata } from './music-batches.mjs';
+import { musicPromptRewriteInput } from './music-prompt-rewrite.mjs';
 
 export const QUEUE_KEY = 'black-obsidian.script-queue.v1';
 const taskIds = tracks => [...new Set(tracks.map(t => t.taskId || t.id).filter(Boolean))];
@@ -25,7 +26,7 @@ export function restoreJobs(saved) {
 // Every paid transition is persisted before the request. Interrupted submissions
 // are never retried automatically, even if a browser reload lost their response.
 export function createScriptQueue({ initial = [], save, request, getProvider, exportMaterials, onComplete = () => {}, onArchive = () => {}, onLocalCancelled = () => {}, now = Date.now, uuid = () => crypto.randomUUID() }) {
-  let state = { jobs: restoreJobs(initial), running: false, targetIds: null, notice: '' }, busy = false;
+  let state = { jobs: restoreJobs(initial), running: false, targetIds: null, notice: '', rewriting: null }, busy = false;
   const listeners = new Set();
   const emit = () => listeners.forEach(fn => fn());
   function commit(jobs, patch = {}) { save(jobs); state = { ...state, ...patch, jobs }; emit(); }
@@ -107,11 +108,13 @@ export function createScriptQueue({ initial = [], save, request, getProvider, ex
       commit([...state.jobs, job]); return job.id;
     },
     startOnly(id) {
+      if (state.rewriting) throw new Error('正在重新生成提示词，请等待完成。');
       const job = state.jobs.find(item => item.id === id && !item.archived);
       if (!job || !['queued', 'ready'].includes(job.status)) return;
       commit(state.jobs, { running: true, targetIds: [...new Set([...(state.running && state.targetIds || []), id])], notice: '仅处理所选情节；其他等待任务保持暂停。' });
     },
     start() {
+      if (state.rewriting) throw new Error('正在重新生成提示词，请等待完成。');
       if (state.jobs.some(j => !j.archived && j.status === 'uncertain')) throw new Error('存在提交结果未知的任务，请先填写原任务 ID 恢复，或在服务商确认未提交后重试。');
       commit(state.jobs, { running: true, targetIds: null, notice: '' });
     },
@@ -146,8 +149,31 @@ export function createScriptQueue({ initial = [], save, request, getProvider, ex
       if (!job || job.status !== 'complete' || job.exportState === 'exporting') return;
       await doExport(job, directory || job.exportDirectory);
     },
+    async rewriteScenePrompt(jobId, keywords) {
+      if (busy || state.running || state.rewriting) throw new Error('请先暂停配乐队列，待当前操作结束后重新生成提示词。');
+      const activeJob = () => state.jobs.find(job => job.id === jobId && !job.archived && job.source !== 'library' && job.segment);
+      const job = activeJob();
+      if (!job) throw new Error('本段配乐任务已关闭或不可重写。');
+      if (!job.score || ['planning', 'submitting', 'uncertain', 'pending', 'pausedQuery'].includes(job.status)) {
+        throw new Error('请等待本段策划和音乐生成完成后重写提示词。');
+      }
+      const input = musicPromptRewriteInput(job, keywords);
+      const provider = providerFor(job.gemini, true);
+      state = { ...state, rewriting: job.id, notice: '' };
+      emit();
+      try {
+        const result = await request('/api/script/score', { ...input, provider, model: job.gemini.model });
+        if (!activeJob()) return false;
+        const score = parseScoreResponse(JSON.stringify(result.score), input.durationSeconds);
+        patch(job.id, { promptRevision: { keywords: keywords.trim(), score, createdAt: now() } });
+        return true;
+      } finally {
+        state = { ...state, rewriting: null };
+        emit();
+      }
+    },
     async tick() {
-      if (busy) return;
+      if (busy || state.rewriting) return;
       busy = true;
       let job, phase = '', receivedTracks;
       try {

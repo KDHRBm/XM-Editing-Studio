@@ -22,14 +22,20 @@ export function dshKeywordMessages(input) {
   const scope = input.segmented
     ? `只在真正需要换配乐的情绪转折处分1–${input.segmentCount}段，不凑段数，不按场次或句子机械拆分。每段只分析startLine至endLine的原文；行号连续、不重叠，覆盖本集第1行至最后一行，各集独立从1开始。title最多40字。`
     : '每集是一个连续配乐单元，选能承载主线冲突与情绪落点的音乐方向；不要把互相矛盾的小片段情绪全塞进检索词。';
+  const shapeRule = input.segmented
+    ? batch
+      ? '本轮为批量分段：result.episodes 中每一集都必须包含 id、summary、keywords、segments；segments 是必填数组，即使整集只需一段也返回一个段落对象。整集摘要不能代替分段，不能把各集 segments 合并放在 result 下。'
+      : '本轮为单集分段：result.segments 是必填数组，即使只需一段也返回一个段落对象；不要包装 episodes。'
+    : '';
   const content = skillRule + '本轮是第一阶段：剧情分析与检索关键词。只分析本轮剧本，不推荐曲目，不输出matches，不要求先提供候选音乐。' + storyRule + scope
+    + shapeRule
     + 'summary用40–160字简体中文说明具体事件→主情绪及转折→配乐用途；不适合的情绪可在summary说明，不能放进keywords参与检索。'
     + 'keywords选3–6个独立、常见、可检索曲名的短词，首项必须是主导情绪；先选2–4个有原文依据的情绪/冲突词，再按需要补时代或风格，乐器最多1个且可不选。优先从libraryVocabulary选符合剧情的词，词表只是现有曲名用词，不代表每项都合适；缺词时用简短同义词，不强行改变剧情。复合词拆开，如“悬疑紧张”拆为“悬疑”“紧张”；不造“医院来电”“甜腻钢琴”等场景或编曲短语，不写人名、集号，不用多种语言重复同一概念凑数。'
     + 'musicRequirements和customKeywords是用户偏好，须结合剧情；明确的禁用要求须遵守，不把“不要悲伤”中的悲伤当正向关键词。所有集数一次完成，每个id原样返回一次，不混集、不遗漏。'
-    + (batch ? '' : '本轮是单集任务，不额外包装episodes；整集模式不额外包装segments。')
+    + (batch || input.segmented ? '' : '本轮是单集整集任务，不额外包装episodes或segments。')
     + materialRule + `结果结构（示例文字不是答案，分段数和行号按原文填写）：${JSON.stringify(example)}`;
   const source = batch
-    ? { episodes: input.episodes.map(({ script, ...episode }) => ({ ...episode, ...(input.segmented ? { numberedScript: numbered(script) } : { script }) })) }
+    ? { episodes: input.episodes.map(({ script, ...episode }) => ({ ...episode, ...(input.segmented ? { totalLines: script.split('\n').length, numberedScript: numbered(script) } : { script }) })) }
     : { title: input.title, ...(input.segmented ? { numberedScript: numbered(input.script) } : { originalScript: input.script }) };
   return [{ role: 'system', content }, { role: 'user', content: JSON.stringify({ ...preferences(input), libraryVocabulary: musicTitleVocabulary(input.tracks), ...source }) }];
 }
@@ -47,7 +53,11 @@ export function dshMatchMessages(input, units) {
     + '选择顺序：明确禁用要求→剧情主情绪与冲突→配乐用途→用户正向偏好→场景/时代→风格/乐器。乐器相同或词面重合不能抵消情绪相反。musicRequirements中的禁用要求须遵守；时代和风格通常是偏好，不把古装配电子等组合一律排除，用户明确要求反差配乐时按要求判断。曲名语义不足以支持推荐时不要猜测；结合完整标题理解，Trap可能是曲风，含糊意象或纯编号不能证明阴谋或其他具体剧情。'
     + '每集/段按契合度排序，目标5首，最多8首不同音乐；确实不足时保留合适项并用noMatchReason说明缺什么情绪的曲目，不能用反向情绪凑数；无合适项则matches为空。补充与纠正时遵守同样标准。'
     + 'reason用30–80字简体中文说明“本段具体事件/人物处境→曲名已有的情绪或风格→适合的配乐用途”，外语剧本也用中文解释，人物和曲名可保留原文。每首有各自依据，不重复万能套话，不写未发生的剧情，不把不推荐理由放进reason。只依据标题语义，未试听，不编造BPM、速度、音色、旋律、鼓点或具体演奏效果。'
-    + (batch ? '只复制本集/本段candidates中的ref，不返回曲名或猜测ID；依据本轮记录与同批结果，同剧集号相差不超过2的集数不重复推荐同一音乐。邻集已用曲由软件先过滤，不猜测未提供的历史；同一集跨段可为主题连续性复用，但须在各段候选中且有独立理由。' : '只复制本段musicTitles中的完整id，不返回曲名或猜测ID。')
+    + (batch ? (input.segmented
+      ? '每集 candidates 是共用曲名表，按 ref 查询标题。每段只从自己的 candidateRefs 中选编号，不返回曲名或猜测ID。'
+      : '只复制本集 candidates 中的 ref，不返回曲名或猜测ID。')
+      + '同剧集号相差不超过2的集数不重复推荐同一音乐。邻集已用曲由软件先过滤，不猜测未提供的历史；同一集跨段可为主题连续性复用，但须在各段候选中且有独立理由。'
+      : '只复制本段musicTitles中的完整id，不返回曲名或猜测ID。')
     + '所有集数/分段id原样返回一次；不改行号、不跨集引用候选。noMatchReason最多300字，足量且无问题时填空。' + materialRule
     + `结果结构：${JSON.stringify(example)}`;
   // Batch matching previously received only summaries. Supply each included

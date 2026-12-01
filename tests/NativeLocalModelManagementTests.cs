@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Diagnostics;
 using System.Text;
 using System.Threading;
@@ -21,7 +22,7 @@ namespace XM.Native {
             internal bool Running = true, Loaded, FailDelete;
             internal int Deletes, Unloads;
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) {
-                Check(request.RequestUri.Host == "127.0.0.1" && request.RequestUri.Port == 11435, "Never send a model operation to a remote endpoint.");
+                Check(request.RequestUri.Host == "127.0.0.1" && request.RequestUri.Port == Host.localModelPort && Host.OwnsLocalModelListener(), "Never send a model operation to a foreign listener.");
                 if (!Running) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
                 string path = request.RequestUri.AbsolutePath;
                 if (path == "/api/delete") {
@@ -58,13 +59,26 @@ namespace XM.Native {
                 "layers", new[] { J.Obj("digest", blob, "size", new FileInfo(Path.Combine(root, "blobs", blob.Replace(':', '-'))).Length) }));
         }
         public static int Main(string[] args) {
-            if (args.Length > 0 && args[0] == "serve") { Thread.Sleep(30000); return 0; }
+            if (args.Length > 0 && args[0] == "serve") {
+                int port = new Uri("http://" + Environment.GetEnvironmentVariable("OLLAMA_HOST")).Port;
+                var workerListener = new TcpListener(IPAddress.Loopback, port);
+                workerListener.Start();
+                try { Thread.Sleep(30000); } finally { workerListener.Stop(); }
+                return 0;
+            }
             if (args.Length > 1 && args[0] == "inventory") { Console.WriteLine(J.Encode(LocalModelInventory.Read(args[1]))); return 0; }
             string root = Path.Combine(Path.GetTempPath(), "xm-model-management-" + Guid.NewGuid().ToString("N"));
             var host = new StudioHost { DataDir = root, localHardware = J.Obj("ramGB", 16, "vramGB", 8) };
             var fake = new FakeOllama { Host = host };
-            host.http = new HttpClient(fake);
+            host.http = new HttpClient();
+            host.localModelHttp.Dispose();
+            host.localModelHttp = new HttpClient(fake);
+            var other = new TcpListener(IPAddress.Loopback, LocalModelPort.Default) { ExclusiveAddressUse = true };
             try {
+                try { other.Start(); }
+                catch (SocketException error) {
+                    if (error.SocketErrorCode != SocketError.AddressAlreadyInUse && error.SocketErrorCode != SocketError.AccessDenied) throw;
+                }
                 string blob = AddBlob(host.LocalModelsPath, "synthetic shared model weights");
                 string config = AddBlob(host.LocalModelsPath, "{\"model_family\":\"test\",\"model_type\":\"4B\",\"file_type\":\"Q4\"}");
                 AddManifest(host.LocalModelsPath, "registry.ollama.ai/library/qwen3.5/4b", blob, config);
@@ -93,9 +107,12 @@ namespace XM.Native {
                 finally { host.localModelGate.Release(); }
                 Directory.CreateDirectory(host.LocalRuntime);
                 File.Copy(System.Reflection.Assembly.GetExecutingAssembly().Location, host.LocalOllamaExe);
-                Check(Reject(() => host.LocalModelAction("delete-model", "custom/story:latest", J.Obj("confirmModel", "custom/story:latest")).GetAwaiter().GetResult()), "Do not mutate an external service.");
+                var started = host.LocalModelAction("start", "").GetAwaiter().GetResult();
+                Check(J.Bool(started, "running") && host.localModelPort != LocalModelPort.Default, "Occupied default port selects another port.");
+                int serviceId = host.localModelServer.Id;
+                host.StartLocalModelServer().GetAwaiter().GetResult();
+                Check(host.localModelServer.Id == serviceId && !LocalModelPort.IsOwned(LocalModelPort.Default, serviceId), "Existing managed service is reused and the foreign listener is excluded.");
                 Check(fake.Deletes == 0, "No delete requests before authorization and ownership checks.");
-                host.localModelServer = Process.Start(new ProcessStartInfo(host.LocalOllamaExe, "serve") { UseShellExecute = false, CreateNoWindow = true });
                 fake.Loaded = true;
                 var unloaded = host.LocalModelAction("unload-model", "custom/story:latest").GetAwaiter().GetResult();
                 Check(fake.Unloads == 1 && J.Arr(J.Get(unloaded, "models")).Length == 2, "Unload keeps downloaded model files.");
@@ -116,7 +133,17 @@ namespace XM.Native {
                 Console.WriteLine("PASS: offline inventory, shared sizes, model ownership, confirmation, inference/download guards, unload and delete errors.");
                 return 0;
             } catch (Exception error) { Console.Error.WriteLine(error); return 1; }
-            finally { host.StopLocalModelServer().GetAwaiter().GetResult(); host.http.Dispose(); if (Directory.Exists(root)) Directory.Delete(root, true); }
+            finally {
+                try {
+                    host.StopLocalModelServer().GetAwaiter().GetResult();
+                    if (other.Server.IsBound) Check(LocalModelPort.IsOwned(LocalModelPort.Default, Process.GetCurrentProcess().Id), "Stopping the managed service leaves the other listener running.");
+                } finally {
+                    other.Stop();
+                    host.localModelHttp.Dispose();
+                    host.http.Dispose();
+                    if (Directory.Exists(root)) Directory.Delete(root, true);
+                }
+            }
         }
     }
 }

@@ -28,6 +28,45 @@ test('organizer extracts only English subtitles and preserves decimal numbers an
   assert.equal(splitScript('\n\n[EN] LIN: Hello.')[0].sourceLine, 3);
   assert.throws(() => splitScript('a'.repeat(30001)), /30000/);
 });
+test('whole-script tasks do not accept a scene rewrite request', async () => {
+  const { q, calls, advance } = harness();
+  const id = q.add(input, gemini, suno);
+  q.start();
+  await q.tick();
+  await q.tick();
+  advance();
+  await q.tick();
+  q.pause();
+  const completed = q.snapshot().jobs.find(job => job.id === id);
+  assert.equal(completed.status, 'complete');
+  const requestCount = calls.length;
+  await assert.rejects(q.rewriteScenePrompt(id, '低音弦乐、克制'), /不可重写/);
+  assert.equal(calls.length, requestCount);
+  assert.deepEqual(q.snapshot().jobs.find(job => job.id === id), completed);
+});
+test('rewriting one scene sends only that scene and leaves its sibling prompt intact', async () => {
+  const source = '[EN] LIN: It rained all night.\n[EN] LIN: The sun is rising.';
+  const selected = { id: 'morning', title: '日出', startLine: 2, endLine: 2, summary: '天亮', keywords: ['希望'] };
+  const originalScore = parseScoreResponse(JSON.stringify(score));
+  const { q, calls, saved } = harness({ initial: [
+    { ...input, id: 'night', batchId: 'episode', script: source, lines: splitScript(source).slice(0, 1),
+      segment: { id: 'night', title: '夜雨', startLine: 1, endLine: 1 }, status: 'pending', score: originalScore, gemini, suno, tracks: [], taskIds: ['night-track'] },
+    { ...input, id: 'morning', batchId: 'episode', script: source, lines: splitScript(source).slice(1),
+      segment: selected, status: 'complete', score: originalScore, gemini, suno, tracks: [], taskIds: ['morning-track'] },
+  ] });
+  const before = q.snapshot().jobs;
+  assert.equal(await q.rewriteScenePrompt('morning', '柔和钢琴\n慢慢变明亮'), true);
+  assert.deepEqual(calls.map(call => call.url), ['/api/script/score']);
+  assert.equal(calls[0].body.script, '[EN] LIN: The sun is rising.');
+  assert.equal(calls[0].body.lines[0].sourceLine, 1);
+  assert.match(calls[0].body.hint, /柔和钢琴\n慢慢变明亮/);
+  assert.deepEqual(q.snapshot().jobs[0], before[0]);
+  assert.deepEqual(q.snapshot().jobs[1].score, before[1].score);
+  assert.deepEqual(q.snapshot().jobs[1].taskIds, before[1].taskIds);
+  assert.equal(saved.at(-1)[1].promptRevision.keywords, '柔和钢琴\n慢慢变明亮');
+  await assert.rejects(q.rewriteScenePrompt('episode', '钢琴'), /不可重写/);
+  assert.equal(calls.length, 1);
+});
 test('strict Gemini schema and CSV escaping', () => {
   assert.throws(() => parseScoreResponse('Here is a song'), /JSON/);
   assert.throws(() => parseScoreResponse(JSON.stringify({ ...score, style: 'a'.repeat(1001) })), /1000/);
