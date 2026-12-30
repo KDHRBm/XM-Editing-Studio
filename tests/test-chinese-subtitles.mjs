@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { splitScript, validateScoreRequest, validateLines, materialTexts, scoreMessages } from '../app/shared/script-score.mjs';
+import { batchSubtitleLines } from '../app/shared/batch-analysis.mjs';
 import { newProject, rememberProject } from '../app/shared/script-projects.mjs';
 import { createScriptQueue, restoreJobs } from '../app/shared/script-queue.mjs';
 
@@ -15,6 +16,31 @@ test('Chinese speaker lines output only dialogue after either colon without punc
 test('Chinese markers support simplified and traditional Chinese', () => {
   const script = '[ZH] 小明：等等...\n[CN] 小红: 我知道了。\n【中文】 阿明：你在哪裡？\n[zh-TW] 小美：請等一下！\n[ZH-CN] 张三：OK.';
   assert.deepEqual(splitScript(script, 'zh').map(line => line.text), ['等等', '我知道了', '你在哪裡', '請等一下', 'OK']);
+});
+
+test('Chinese subtitle text replaces every 死 with uppercase S and omits punctuation', () => {
+  const script = '第1集\n小明：死心吧！你差点吓死我。\n[ZH] 小红：死。\n[EN] JACK: I saw the sign 死.';
+  const task = { script, settings: { subtitleLanguage: 'zh' } };
+  const expected = ['S心吧', '你差点吓S我', 'S'];
+  const texts = lines => lines.map(line => line.text);
+  assert.deepEqual(texts(splitScript(script, 'zh')), expected);
+  assert.deepEqual(texts(batchSubtitleLines(task)), expected);
+  assert.deepEqual(texts(batchSubtitleLines({ ...task, settings: { subtitleLanguage: 'en' } })), ['I saw the sign']);
+});
+
+test('custom words replace Chinese dialogue once in workspace and batch', () => {
+  const script = '第1集 老子\n△ 老子身上有血。\n老子：老子不怕死，流血也不怕。\n[EN] HERO: I am not afraid.';
+  const rules = [{ from:'死', to:'亖' }, { from:'血', to:'雪' }, { from:'老子', to:'我' }, { from:'我', to:'吾' }];
+  const expected = ['我不怕亖流雪也不怕'];
+  const texts = rows => rows.map(row => row.text);
+  assert.deepEqual(texts(splitScript(script, 'zh', rules)), expected);
+  assert.deepEqual(texts(batchSubtitleLines({ script, settings:{ subtitleLanguage:'zh' } }, rules)), expected);
+  assert.deepEqual(texts(batchSubtitleLines({ script:script.split('\n').slice(0, 3).join('\n'), settings:{ subtitleLanguage:'auto' } }, rules)), expected);
+  assert.deepEqual(texts(splitScript(script, 'en', rules)), ['I am not afraid.']);
+  assert.deepEqual(texts(splitScript('甲：死。', 'zh', [])), ['死']);
+  assert.deepEqual(texts(splitScript('甲：死心和死。', 'zh', [...rules, { from:'死心', to:'放下' }])), ['放下和亖']);
+  assert.deepEqual(texts(splitScript('甲：A+B。', 'zh', [{ from:'A+B', to:'合计' }])), ['合计']);
+  assert.throws(() => splitScript('甲：死。', 'zh', [...rules, { from:'死', to:'S' }]), /重复规则/);
 });
 
 test('Chinese mode rejects directions, scene metadata and other subtitle languages', () => {

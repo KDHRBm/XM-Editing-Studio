@@ -222,7 +222,8 @@ export function createScriptQueue({ initial = [], save, request, getProvider, ex
         stop(error);
         if (job) {
           let change;
-          if (phase === 'submit') change = { ...(receivedTracks ? { tracks: receivedTracks, taskIds: taskIds(receivedTracks) } : {}), status: 'uncertain', error: `${error} 提交可能已成功，请核对服务商记录，不会自动重复提交。` };
+          if (phase === 'submit' && !receivedTracks && err.code === 'SUNO_MODEL_DISABLED') change = { status: 'error', phase, error };
+          else if (phase === 'submit') change = { ...(receivedTracks ? { tracks: receivedTracks, taskIds: taskIds(receivedTracks) } : {}), status: 'uncertain', error: `${error} 提交可能已成功，请核对服务商记录，不会自动重复提交。` };
           else if (phase === 'query') change = { status: (job.failures || 0) >= 2 ? 'pausedQuery' : 'pending', failures: (job.failures || 0) + 1, error, lastQueryAt: now() };
           else if (phase === 'export') change = { exportState: 'error', exportError: error };
           else change = { status: 'error', phase, error };

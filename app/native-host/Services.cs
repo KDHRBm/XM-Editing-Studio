@@ -16,7 +16,10 @@ using Microsoft.Web.WebView2.WinForms;
 namespace XM.Native {
     internal sealed partial class StudioHost {
         private Engine jyEngine, watermarkEngine, periodEngine;
+        private readonly JianyingMcp jianyingMcp = new JianyingMcp();
+        private bool mcpOpening;
         private object jyState = J.Obj("ready", false, "status", "引擎准备中", "queue", new object[0]);
+        private CancellationTokenSource subtitleClose;
         private WebView2 jyAiView;
         private readonly HttpClient http = new HttpClient(new HttpClientHandler { AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate }) { Timeout = Timeout.InfiniteTimeSpan };
         private readonly ConcurrentDictionary<string, CancellationTokenSource> requests = new ConcurrentDictionary<string, CancellationTokenSource>();
@@ -40,6 +43,21 @@ namespace XM.Native {
             browserWatermark = new BrowserWatermark(ClientDir, DataDir);
         }
         private async Task StopServices() {
+            jianyingMcp.Dispose();
+            CancelLocalCut();
+            CancelBatchScore();
+            var finishingScore = batchScoreTask;
+            if (finishingScore != null) {
+                try { await finishingScore; }
+                catch (OperationCanceledException) { }
+                catch (Exception e) { Log("batch-score shutdown: " + e.GetType().Name); }
+            }
+            var finishingCut = localCutTask;
+            if (finishingCut != null) {
+                try { await finishingCut; }
+                catch (OperationCanceledException) { }
+                catch (Exception e) { Log("local-cut shutdown: " + e.GetType().Name); }
+            }
             aiInput.Invalidate();
             StopLocalModels();
             StopVoice();
@@ -84,9 +102,38 @@ namespace XM.Native {
                 case "period-batch-enabled": return await ConfigurePeriod(J.Bool(p, "enabled"), "compatible", true);
                 case "period-copy": return await CopySubtitle(J.Str(p, "text"), J.Map(J.Get(p, "options")));
                 case "clipboard-text": await WriteClipboard(J.Str(p, "text"), J.Str(p, "text")); return true;
+                case "batch-score":
+                    if (sender != MainView || Exiting) throw new InvalidOperationException("请在主窗口使用自动配乐。");
+                    return await BatchScoreAction(J.Str(p, "action"), J.Get(p, "input"));
+                case "local-cut":
+                    if (sender != MainView || Exiting) throw new InvalidOperationException("请在主窗口使用指令剪辑。");
+                    return await LocalCutAction(J.Str(p, "action"), J.Get(p, "input"));
+                case "jianying-mcp": {
+                    if (sender != MainView || Exiting) throw new InvalidOperationException("请在剪辑台主窗口连接剪映。");
+                    bool opening = J.Str(p, "action") == "open";
+                    if (mcpOpening || (opening && (J.Bool(jyState, "recording") || J.Get(jyState, "modal") != null)))
+                        throw new InvalidOperationException("请先完成当前剪映操作，再切换草稿。");
+                    if (J.Str(p, "action") != "status" && (subtitleClose != null || J.Bool(jyState, "busy")))
+                        throw new InvalidOperationException("剪映批量工具正在运行，请等待任务完成。");
+                    if (!opening) return await jianyingMcp.Call(p);
+                    mcpOpening = true;
+                    try { return await jianyingMcp.Call(p); }
+                    finally { mcpOpening = false; }
+                }
                 case "jianying-action": {
                     string action = J.Str(p, "action");
-                    if (!new[] { "status", "stop", "modal", "scan", "wizard", "export", "extract", "fonts", "unhide", "restore_punctuation", "split_long_subtitles", "paths", "files", "preview", "rename", "settings", "select_template", "rename_template", "delete_template", "ai_result", "recording_capture_ready", "scan_capture_ready" }.Contains(action)) throw new Exception("无效的剪映操作。");
+                    if (mcpOpening && action != "status" && action != "stop")
+                        throw new InvalidOperationException("剪映正在打开草稿，请稍候。");
+                    if (!new[] { "status", "stop", "modal", "scan", "wizard", "export", "extract", "fonts", "unhide", "restore_punctuation", "replace_subtitle_text", "split_long_subtitles", "paths", "files", "preview", "rename", "settings", "select_template", "rename_template", "delete_template", "ai_result", "recording_capture_ready", "scan_capture_ready" }.Contains(action)) throw new Exception("无效的剪映操作。");
+                    if (subtitleClose != null) {
+                        if (action == "stop") subtitleClose.Cancel();
+                        else if (action != "status") throw new InvalidOperationException("字幕工程正在等待剪映退出，请稍候。");
+                        var closing = new Dictionary<string, object>(J.Map(jyState));
+                        closing["busy"] = true;
+                        closing["status"] = "正在等待剪映退出…";
+                        return closing;
+                    }
+                    if (SubtitleActionNeedsClose(action)) return await RunSubtitleAction(action, J.Get(p, "args"));
                     if (action == "scan") webScanActive = J.Bool(J.Get(p, "args"), "webScan");
                     if (action == "scan" || action == "preview" && J.Bool(J.Get(p, "args"), "ai")) jyAiView = sender;
                     try { jyState = await jyEngine.Call(action, J.Get(p, "args")); return jyState; }
@@ -109,6 +156,27 @@ namespace XM.Native {
                 case "local-model-action": return await LocalModelAction(J.Str(p, "action"), J.Str(p, "model"), J.Get(p, "settings"));
                 case "voice-action": if (sender != MainView) throw new Exception("请在工作台音频克隆页面操作。"); return await VoiceAction(J.Str(p, "action"), J.Get(p, "value"));
                 default: throw new Exception("未知本机操作：" + command);
+            }
+        }
+        internal static bool SubtitleActionNeedsClose(string action) {
+            return action == "extract" || action == "fonts" || action == "unhide" || action == "restore_punctuation" || action == "split_long_subtitles";
+        }
+        private async Task<object> RunSubtitleAction(string action, object args) {
+            using (var close = new CancellationTokenSource()) {
+                subtitleClose = close;
+                try {
+                    jyState = await jyEngine.Call("status");
+                    if (J.Bool(jyState, "busy") || J.Bool(jyState, "recording") || J.Get(jyState, "modal") != null)
+                        throw new InvalidOperationException("请先完成或中断当前剪映任务。");
+                    if (!Directory.Exists(J.Str(jyState, "draftDir"))) throw new InvalidOperationException("请先选择存在的草稿目录。");
+                    string selected = J.Str(quickSettings ?? J.Map(J.Read(Path.Combine(DataDir, "quick-launch.json"), null)), "selected");
+                    await Task.Run(() => CloseJianyingForSubtitles(selected, close.Token));
+                    close.Token.ThrowIfCancellationRequested();
+                    jyState = await jyEngine.Call(action, args);
+                    return jyState;
+                } catch (OperationCanceledException) {
+                    return jyState;
+                } finally { subtitleClose = null; }
             }
         }
         private string ChooseFolder(string initialFolder = "") { return ModernFolderPicker.ShowDialog(MainWindow.Handle, "选择文件夹", initialFolder); }

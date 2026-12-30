@@ -146,6 +146,7 @@ internal sealed partial class JianYingEngine
     private Dictionary<string, string> _recordingImages;
     private Dictionary<string, int[]> _coordinateFrames = new Dictionary<string, int[]>();
     private int[] _lastButtonFrame;
+    private IntPtr _lastButtonWindow;
     private Dictionary<string, int[]> _recordingFrames;
     // Capture dependencies also allow regression tests without moving the user's mouse.
     private Func<Point> _readCursor = ReadCursor;
@@ -216,7 +217,7 @@ internal sealed partial class JianYingEngine
 
     private static bool ShouldUseMainEditor(string step, int[] foreground, int[] candidate, bool foregroundIsHome)
     {
-        return IsEditorExportStep(step) && foreground != null && candidate != null &&
+        return (IsEditorExportStep(step) || step == "draft_close") && foreground != null && candidate != null &&
             (foregroundIsHome || foreground[2] < 1000 || foreground[3] < 600) &&
             candidate[2] >= 1000 && candidate[3] >= 600;
     }
@@ -231,7 +232,7 @@ internal sealed partial class JianYingEngine
         IntPtr window = NativeWin32.GetAncestor(NativeWin32.GetForegroundWindow(), 2);
         _lastButtonFrame = WindowFrame(window);
         bool foregroundIsHome = _draftScope != null && window == _draftScope.Window;
-        if (IsEditorExportStep(step) && (foregroundIsHome || _lastButtonFrame[2] < 1000 || _lastButtonFrame[3] < 600))
+        if ((IsEditorExportStep(step) || step == "draft_close") && (foregroundIsHome || _lastButtonFrame[2] < 1000 || _lastButtonFrame[3] < 600))
         {
             IntPtr editor = NativeWin32.FindJianyingWindow(_draftScope == null ? IntPtr.Zero : _draftScope.Window, window);
             if (editor != IntPtr.Zero && editor != window)
@@ -244,6 +245,7 @@ internal sealed partial class JianYingEngine
                 }
             }
         }
+        _lastButtonWindow = window;
         Rectangle workingArea = System.Windows.Forms.Screen.FromHandle(window).WorkingArea;
         if (ShouldMaximizeEditor(step, frame, _lastButtonFrame, workingArea))
         {
@@ -365,7 +367,58 @@ internal sealed partial class JianYingEngine
         var normal = MatchButton(template, search);
         if (normal.HasValue) return normal;
         using (var icon = CloseIconMask(template))
-        using (var scene = CloseIconMask(search)) return MatchButtonCore(icon, scene, 1);
+        using (var scene = CloseIconMask(search))
+        {
+            var exact = MatchButtonCore(icon, scene, 1);
+            return exact ?? MatchCloseIconShape(icon, scene);
+        }
+    }
+
+    private static List<Point> CloseIconPixels(Bitmap mask, int cx, int cy, int radius)
+    {
+        var pixels = new List<Point>();
+        for (int y = -radius; y <= radius; y++)
+        for (int x = -radius; x <= radius; x++)
+            if (mask.GetPixel(cx + x, cy + y).R != 0) pixels.Add(new Point(x, y));
+        return pixels;
+    }
+
+    private static Point? MatchCloseIconShape(Bitmap icon, Bitmap scene)
+    {
+        int radius = Math.Min(8, (Math.Min(icon.Width, icon.Height) - 1) / 2);
+        var recorded = CloseIconPixels(icon, icon.Width / 2, icon.Height / 2, radius);
+        // The light strokes of an X reach all four quadrants. A dash or a box
+        // must not pass the relaxed match when stroke widths differ.
+        if (recorded.Count < 12 || !HasCloseIconDiagonals(recorded)) return null;
+        var expected = new Point(scene.Width / 2, scene.Height / 2);
+        Point? match = null;
+        int nearest = int.MaxValue;
+        for (int y = Math.Max(radius, expected.Y - 8); y <= Math.Min(scene.Height - radius - 1, expected.Y + 8); y++)
+        for (int x = Math.Max(radius, expected.X - 8); x <= Math.Min(scene.Width - radius - 1, expected.X + 8); x++)
+        {
+            int distance = Math.Abs(x - expected.X) + Math.Abs(y - expected.Y);
+            if (distance >= nearest) continue;
+            var candidate = CloseIconPixels(scene, x, y, radius);
+            if (candidate.Count < 12 || !HasCloseIconDiagonals(candidate)) continue;
+            int overlap = recorded.Intersect(candidate).Count();
+            if (overlap * 2 < Math.Max(recorded.Count, candidate.Count)) continue;
+            if (CloseIconCoverage(recorded, candidate) < .88 || CloseIconCoverage(candidate, recorded) < .88) continue;
+            match = new Point(x, y);
+            nearest = distance;
+        }
+        return match;
+    }
+
+    private static bool HasCloseIconDiagonals(List<Point> pixels)
+    {
+        return pixels.Count(pixel => Math.Abs(Math.Abs(pixel.X) - Math.Abs(pixel.Y)) <= 2) >= pixels.Count * .85 &&
+            pixels.Any(p => p.X <= -3 && p.Y <= -3) && pixels.Any(p => p.X >= 3 && p.Y <= -3) &&
+            pixels.Any(p => p.X <= -3 && p.Y >= 3) && pixels.Any(p => p.X >= 3 && p.Y >= 3);
+    }
+
+    private static double CloseIconCoverage(List<Point> source, List<Point> target)
+    {
+        return (double)source.Count(a => target.Any(b => Math.Abs(a.X - b.X) <= 1 && Math.Abs(a.Y - b.Y) <= 1)) / source.Count;
     }
 
     private static bool LegacyButtonReady(string mode, Bitmap patch)
@@ -410,11 +463,16 @@ internal sealed partial class JianYingEngine
             ? "未找到录制的按钮（" + step + "），已停止以免误点，请确认界面或重新录制。"
             : "等待剪映切换到录制窗口超时（" + step + "）。当前窗口：" + (_lastButtonFrame == null ? "未知" : string.Join(",", _lastButtonFrame)) + "；请确认草稿已打开且窗口大小和显示缩放未改变。");
         Point target = found.Value;
+        IntPtr matchedButtonWindow = _lastButtonWindow;
         AvoidExportTarget(target, gen);
         SafeClick(target.X, target.Y, gen, () => {
             Point current;
             if (!TryResolveButton(step, coords, out current) || Math.Abs(current.X - point.X) > 2 || Math.Abs(current.Y - point.Y) > 2)
                 throw new ExportRetryableException("剪映窗口在点击前发生切换，请等待界面稳定。");
+            if (step == "draft_close" && _coordinateFrames.ContainsKey(step) &&
+                (_lastButtonWindow != matchedButtonWindow ||
+                 NativeWin32.GetAncestor(NativeWin32.WindowFromPoint(new NativeWin32.POINT { X = target.X, Y = target.Y }), 2) != matchedButtonWindow))
+                throw new ExportRetryableException("关闭草稿按钮被其他窗口挡住，等待剪映编辑窗口就绪后重试。");
             if (validateTarget != null) validateTarget();
         });
     }

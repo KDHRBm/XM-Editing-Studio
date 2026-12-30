@@ -108,8 +108,8 @@ export function rhythmLines(text, language = 'en') {
   return lines;
 }
 
-export function extractSubtitles(script, selectedLanguage = 'auto') {
-  if (selectedLanguage === 'zh') return extractChineseSubtitles(script);
+export function extractSubtitles(script, selectedLanguage = 'auto', replacements) {
+  if (selectedLanguage === 'zh') return extractChineseSubtitles(script, replacements);
   const rows = script.split('\n');
   // Keep the established explicit-marker format strict: unmarked directions in
   // a marked script must not unexpectedly become extra subtitles.

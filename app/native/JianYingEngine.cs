@@ -1996,6 +1996,14 @@ internal sealed partial class JianYingEngine
                 BeginOperation(RunPunctuationPreview);
                 break;
 
+            case "replace_subtitle_text":
+                var replacement = new SubtitleReplacement(args["find"] as string, args["replacement"] as string,
+                    !(args["protectEnglish"] is bool) || (bool)args["protectEnglish"]);
+                string replacementRoot = _draftDir;
+                lock (_lock) { _notice = ""; }
+                BeginOperation(gen => RunSubtitleReplacementPreview(replacementRoot, replacement, gen));
+                break;
+
             case "split_long_subtitles":
                 RequirePunctuationIdle();
                 int englishChars = args.Contains("englishChars") ? Convert.ToInt32(args["englishChars"]) : 22;

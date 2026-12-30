@@ -1,3 +1,4 @@
+import { DSH_EPISODE_WINDOW } from './music-recommendation-policy.mjs';
 import { SCRIPT_LIMIT, splitScript, segmentOptions } from './script-score.mjs';
 import { extractChineseSubtitles } from './chinese-subtitles.mjs';
 
@@ -49,19 +50,18 @@ export function splitEpisodes(text) {
   });
   return { episodes, preamble };
 }
-export function batchSubtitleLines(task, preserve = true) {
+export function batchSubtitleLines(task, replacements) {
   const language = task.settings.subtitleLanguage;
   const rows = task.script.split('\n');
   const heading = rows.findIndex(line => episodeHeading(line));
   const subtitleScript = rows.map((line, index) => index <= heading ? '' : line).join('\n');
-  // Keep the existing workspace's Chinese punctuation behavior unchanged.
-  if (language === 'zh') return extractChineseSubtitles(subtitleScript, { preservePunctuation: preserve });
+  if (language === 'zh') return extractChineseSubtitles(subtitleScript, replacements);
   // Retain the episode heading only as Latin-format context; the extractor
   // ignores heading text. Chinese extraction still excludes that entire row.
   const latin = splitScript(rows.map((line, index) => index < heading ? '' : line).join('\n'), language);
   // Prefer the same English/Spanish result as the workspace. Only a script
   // without those dialogue rows falls back to Chinese in batch auto mode.
-  return language === 'auto' && !latin.length ? extractChineseSubtitles(subtitleScript, { preservePunctuation: preserve }) : latin;
+  return language === 'auto' && !latin.length ? extractChineseSubtitles(subtitleScript, replacements) : latin;
 }
 export function nextBatchGroup(tasks, onlyIds = [], limits = {}) {
   const pending = tasks.filter(task => (!onlyIds.length || onlyIds.includes(task.id)) && ['queued', 'paused'].includes(task.status));
@@ -200,8 +200,18 @@ export function createBatchAnalysisQueue({ load, save, analyze, extract = task =
               await persist();
               if (token !== generation) { for (const task of group) update(task.id, { status: 'paused' }); break; }
               const groupIds = new Set(group.map(task => task.id));
-              const neighbors = state.tasks.filter(task => task.projectId === group[0].projectId && !groupIds.has(task.id) && task.status === 'complete' && task.result && group.some(item => Math.abs(item.episodeNumber - task.episodeNumber) <= 2))
-                .map(task => ({ episodeNumber: task.episodeNumber, trackIds: [...new Set((task.result.segments?.flatMap(segment => segment.matches || []) || task.result.matches || []).map(match => match.id))], ...(group[0].settings.analysisMode==='targeted'?{trackNames:[...new Set((task.result.segments?.flatMap(segment=>segment.matches||[])||task.result.matches||[]).map(match=>match.title).filter(title=>typeof title==='string'&&title.trim()))]}: {}) }));
+              const dsh = analyzerKey.startsWith('webai:dsh::');
+              const windowSize = dsh ? DSH_EPISODE_WINDOW : 3;
+              const includeNames = dsh || group[0].settings.analysisMode === 'targeted';
+              const neighbors = state.tasks.filter(task => task.projectId === group[0].projectId && !groupIds.has(task.id)
+                && (dsh || task.status === 'complete') && task.result
+                && group.some(item => Math.abs(item.episodeNumber - task.episodeNumber) < windowSize))
+                .map(task => {
+                  const music = task.result.segments?.flatMap(segment => segment.matches || []) || task.result.matches || [];
+                  const trackIds = [...new Set(music.map(match => match.id))];
+                  const trackNames = includeNames ? [...new Set(music.map(match => match.title).filter(title => typeof title === 'string' && title.trim()))] : undefined;
+                  return { episodeNumber: task.episodeNumber, trackIds, ...(includeNames ? { trackNames } : {}) };
+                });
               const results = await analyze(group, controller.signal, neighbors, reportStage);
               if (token !== generation || controller.signal.aborted) { for (const task of group) update(task.id, { status: 'paused' }); break; }
               if (!Array.isArray(results) || results.length !== group.length || new Set(results.map(item => item?.id)).size !== group.length || group.some(task => !results.some(result => result?.id === task.id && ((result.value?.analysis && Array.isArray(result.value.matches)) || (task.settings.analysisMode==='targeted' && typeof result.error==='string' && result.error.trim()))))) fail('模型未完整返回本批次全部集数的配乐结果，请重试本批次。');

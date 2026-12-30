@@ -5,6 +5,8 @@ using System.Drawing;
 using System.Diagnostics;
 using System.ComponentModel;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
@@ -50,21 +52,101 @@ namespace XM.Native {
         internal static bool ShouldStopJianyingProcess(string name, string path, IEnumerable<string> roots) {
             if (string.IsNullOrEmpty(path)) return false;
             string file = Path.GetFileName(path);
-            if (name == "JianyingPro" && file.Equals("JianyingPro.exe", StringComparison.OrdinalIgnoreCase)) return true;
-            if (name == "JianyingProTray" && file.Equals("JianyingProTray.exe", StringComparison.OrdinalIgnoreCase)) return true;
-            return name == "VEDetector" && file.Equals("VEDetector.exe", StringComparison.OrdinalIgnoreCase)
+            if (!file.Equals(name + ".exe", StringComparison.OrdinalIgnoreCase)) return false;
+            if (IsJianyingEditor(name) || name.Equals("JianyingProTray", StringComparison.OrdinalIgnoreCase)) return true;
+            return SubtitleJianyingProcessNames.Contains(name, StringComparer.OrdinalIgnoreCase)
                 && roots.Any(root => path.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+        }
+        private static readonly string[] SubtitleJianyingProcessNames = {
+            "JianyingPro", "JianyingProTray", "JianyingProUpdate", "JianyingProUpdater", "VEDetector", "vebun", "parfait_crash_handler"
+        };
+        private static bool IsJianyingEditor(string name) { return name.Equals("JianyingPro", StringComparison.OrdinalIgnoreCase); }
+
+        private delegate bool JianyingWindowVisitor(IntPtr window, IntPtr state);
+        [DllImport("user32.dll")] private static extern bool EnumWindows(JianyingWindowVisitor visitor, IntPtr state);
+        [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+        [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+        private static IntPtr[] VisibleJianyingWindows(IEnumerable<Process> processes) {
+            var ids = new HashSet<uint>(processes.Where(p => IsJianyingEditor(p.ProcessName)).Select(p => (uint)p.Id));
+            var windows = new List<IntPtr>();
+            EnumWindows((window, state) => {
+                uint pid;
+                GetWindowThreadProcessId(window, out pid);
+                if (ids.Contains(pid) && IsWindowVisible(window)) windows.Add(window);
+                return true;
+            }, IntPtr.Zero);
+            return windows.ToArray();
+        }
+        private static void CloseJianyingForSubtitles(string selected, CancellationToken token) {
+            var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "JianyingPro"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "JianyingPro")
+            };
+            if (Path.IsPathRooted(selected) && File.Exists(selected)) AddJianyingRoot(roots, selected);
+            int session;
+            using (var current = Process.GetCurrentProcess()) session = current.SessionId;
+            bool closeRequested = false;
+            var timer = Stopwatch.StartNew();
+            while (true) {
+                token.ThrowIfCancellationRequested();
+                var candidates = SubtitleJianyingProcessNames.SelectMany(Process.GetProcessesByName).ToArray();
+                try {
+                    var paths = new Dictionary<Process, string>();
+                    foreach (var process in candidates) {
+                        try {
+                            if (process.SessionId != session || process.HasExited || process.Threads.Count == 0) continue;
+                            string name = process.ProcessName;
+                            string path = process.MainModule.FileName;
+                            if (IsJianyingEditor(name) && ShouldStopJianyingProcess(name, path, roots)) AddJianyingRoot(roots, path);
+                            paths.Add(process, path);
+                        } catch (InvalidOperationException) {}
+                        catch (Win32Exception) {
+                            if (process.HasExited || process.Threads.Count == 0) continue;
+                            if (IsJianyingEditor(process.ProcessName) || process.ProcessName.Equals("JianyingProTray", StringComparison.OrdinalIgnoreCase)) throw;
+                        }
+                    }
+                    var matches = paths.Where(entry => ShouldStopJianyingProcess(entry.Key.ProcessName, entry.Value, roots)).Select(entry => entry.Key).ToArray();
+                    if (matches.Length == 0) return;
+                    var windows = VisibleJianyingWindows(matches);
+                    if (timer.ElapsedMilliseconds >= 12000) {
+                        if (windows.Length > 0) throw new InvalidOperationException("剪映窗口仍然打开。请完成保存确认或关闭剪映窗口，再重试字幕操作。");
+                        throw new InvalidOperationException("剪映后台进程仍在运行，请退出剪映后重试。");
+                    }
+                    if (windows.Length > 0) {
+                        if (!closeRequested) {
+                            foreach (var window in windows.Where(window => GetWindow(window, 4) == IntPtr.Zero))
+                                PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero);
+                            closeRequested = true;
+                        }
+                    } else {
+                        // Give the editor time to finish saving after its window closes.
+                        if (!closeRequested || timer.ElapsedMilliseconds >= 5000) {
+                            foreach (var process in matches.OrderBy(p => IsJianyingEditor(p.ProcessName) ? 1 : 0)) {
+                                token.ThrowIfCancellationRequested();
+                                if (VisibleJianyingWindows(matches).Length > 0) break;
+                                try { if (!process.HasExited) process.Kill(); } catch (InvalidOperationException) {}
+                            }
+                        }
+                    }
+                } catch (Win32Exception error) {
+                    throw new InvalidOperationException("无法关闭或核对剪映进程。请用相同权限运行剪辑台与剪映，或退出剪映后重试。", error);
+                } finally { foreach (var process in candidates) process.Dispose(); }
+                token.WaitHandle.WaitOne(250);
+            }
+        }
+        private static void AddJianyingRoot(HashSet<string> roots, string executable) {
+            string directory = Path.GetDirectoryName(Path.GetFullPath(executable));
+            roots.Add(directory);
+            if (Regex.IsMatch(Path.GetFileName(directory), @"^\d+(\.\d+){1,5}$")) roots.Add(Path.GetDirectoryName(directory));
         }
         private static void RestartJianying(string executable) {
             var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            Action<string> addRoot = path => {
-                string directory = Path.GetDirectoryName(Path.GetFullPath(path));
-                roots.Add(directory);
-                if (Regex.IsMatch(Path.GetFileName(directory), @"^\d+(\.\d+){1,5}$")) roots.Add(Path.GetDirectoryName(directory));
-            };
-            addRoot(executable);
+            AddJianyingRoot(roots, executable);
             foreach (var process in Process.GetProcessesByName("JianyingPro")) using (process) {
-                try { if (!process.HasExited) addRoot(process.MainModule.FileName); }
+                try { if (!process.HasExited) AddJianyingRoot(roots, process.MainModule.FileName); }
                 catch (InvalidOperationException) {}
                 catch (Win32Exception) { throw new Exception("无法确认剪映进程路径，请手动退出剪映后重试。"); }
             }

@@ -1,0 +1,34 @@
+.xm-score {container-type:inline-size; padding:10px 0 14px; border-bottom:1px solid var(--ui-border); margin-bottom:16px; color:var(--ui-text); font-size:13px}
+.xm-score .xs-line,.xm-score .xs-output {display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px}
+.bos-script .xm-score button {display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:34px; padding:6px 12px; white-space:nowrap}
+.xm-score .xs-controls,.xm-score .xs-settings,.xm-score .xs-meta,.xm-score .xs-output {margin-top:14px}
+.xm-score .xs-controls {justify-content:flex-start}
+.xm-score small,.xm-score .xs-meta {font-size:12px; overflow-wrap:anywhere; color:var(--ui-muted)}
+.xm-score .xs-meta {margin-bottom:8px}
+.bos-script .xm-score label {display:flex; align-items:center; gap:6px; margin:0; white-space:nowrap; flex-wrap:wrap; font-size:12px}
+.bos-script .xm-score :is(input,select) {min-width:0; padding:6px 8px; height:33px; background:var(--ui-input); border:1px solid var(--ui-border); border-radius:var(--ui-control); color:var(--ui-text); font-size:13px; font-variant-numeric:tabular-nums}
+.bos-script .xm-score input {width:110px}
+.bos-script .xm-score input[hidden]{display:none}
+.bos-script .xm-score input[type=number] {width:66px}
+.bos-script .xm-score input[type=range],.bos-script .xm-score input[type=checkbox] {padding:0; accent-color:var(--ui-accent)}
+.bos-script .xm-score input[type=checkbox] {width:16px; height:16px; margin:0}
+.bos-script .xm-score select {width:100%; text-overflow:ellipsis}
+.xm-score .xs-row {display:grid; grid-template-columns:minmax(0,1fr) 150px minmax(0,1.2fr); gap:12px; align-items:center; padding:12px 0; border-bottom:1px solid var(--ui-border)}
+.xm-score .xs-row strong,.xm-score .xs-row small {display:block; overflow-wrap:anywhere}
+.xm-score .xs-row small {margin-top:3px; line-height:1.45}
+.xm-score .xs-strip {display:flex; gap:2px; height:7px; overflow:hidden; border-radius:3px}
+.xm-score .xs-strip span {background:var(--ui-accent); min-width:1px}
+.xm-score .xs-strip span:nth-child(even) {opacity:.55}
+.xm-score .xs-strip span[data-muted=true] {background:var(--ui-border)}
+.bos-script .xm-score .xs-check,.xm-score small[data-check=true] {color:var(--ui-warn,var(--ui-accent))}
+.bos-script .xm-score .xs-check {margin-top:10px}
+.xm-score .xs-output {border-top:1px solid var(--ui-border); padding-top:12px}
+.xm-score .xs-output small {width:100%}
+@container (max-width:590px) {
+  .xm-score .xs-row {grid-template-columns:1fr 145px; gap:7px}
+  .xm-score .xs-row select {grid-column:1/-1}
+  .xm-score .xs-settings button {width:100%}
+}
+@container (max-width:340px) {
+  .xm-score .xs-row {grid-template-columns:minmax(0,1fr)}
+}

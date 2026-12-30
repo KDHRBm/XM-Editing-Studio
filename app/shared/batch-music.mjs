@@ -3,9 +3,13 @@ import { validateScript, segmentOptions } from './script-score.mjs';
 import { validateLibraryInput, parseKeywords, parseMatches } from './library-match.mjs';
 import { batchCandidates } from './batch-candidates.mjs';
 import { parseSegments } from './script-segments.mjs';
-import { MUSIC_RECOMMENDATION_RULE, needsMusicReview, mergeMusicSelections, musicShortfall } from './music-recommendation-policy.mjs';
-import { localLibraryKeywordMessages, localSceneExcerpt, musicSemanticTitle, LOCAL_MUSIC_MATCH_RULE } from './music-title-vocabulary.mjs';
+import {
+  DSH_MUSIC_TARGET, DSH_EPISODE_WINDOW, DSH_POOL_SIZE, MIN_MUSIC_RECOMMENDATIONS, MUSIC_RECOMMENDATION_RULE,
+  needsMusicReview, mergeMusicSelections, musicShortfall,
+} from './music-recommendation-policy.mjs';
+import { localLibraryKeywordMessages, localSceneExcerpt, musicDirectoryTags, musicSemanticTitle, LOCAL_MUSIC_MATCH_RULE } from './music-title-vocabulary.mjs';
 import { dshKeywordMessages, dshMatchMessages } from './dsh-music-prompts.mjs';
+import { createDshRanking, dshTitle, prioritizeDshChoices } from './dsh-candidates.mjs';
 import { webMusicWindow, webMusicWindowCount } from './web-music-window.mjs';
 const fail = message => { throw Object.assign(new Error(message), { status: 400 }); };
 export function validateBatchMusic(input, {maxEpisodes = BATCH_GROUP_EPISODES} = {}) {
@@ -138,8 +142,13 @@ function candidateReferences(candidates, compact = false) {
   }
   return references;
 }
-function compactDshCandidates(candidates) {
-  const episodes = referenceCandidates(candidates, candidateReferences(candidates, true));
+function compactDshCandidates(candidates, tracks) {
+  const library = new Map(tracks.map(track => [track.id, track]));
+  const describe = track => {
+    const tags = musicDirectoryTags(library.get(track.id) || track);
+    return tags.length ? { title: track.title, tags } : { title: track.title };
+  };
+  const episodes = referenceCandidates(candidates, candidateReferences(candidates, true), describe);
   return episodes.map(episode => {
     if (!episode.segments) return episode;
     const tracks = new Map();
@@ -150,10 +159,10 @@ function compactDshCandidates(candidates) {
     return { ...episode, candidates: [...tracks.values()], segments };
   });
 }
-function referenceCandidates(candidates, references) {
+function referenceCandidates(candidates, references, describe = track => ({ title: track.title })) {
   const unit = value => {
     const { acceptedMatches, ...rest } = value;
-    return { ...rest, candidates: value.candidates.map((track, index) => ({ ref: references.get(value)[index].ref, title: track.title })) };
+    return { ...rest, candidates: value.candidates.map((track, index) => ({ ref: references.get(value)[index].ref, ...describe(track) })) };
   };
   return candidates.map(episode => episode.segments
     ? { ...episode, segments: episode.segments.map(unit) }
@@ -200,7 +209,7 @@ export function batchMatchMessages(input, candidates, options = {}) {
     return [{ role: 'system', content: LOCAL_MUSIC_MATCH_RULE }, { role: 'user', content: JSON.stringify({ episodes, musicRequirements: input.hint || '', customKeywords: input.customKeywords || [] }) }];
   }
   if (options.deepseekApi || options.webModel) {
-    if (options.companyDsh) return dshMatchMessages(input, compactDshCandidates(candidates));
+    if (options.companyDsh) return dshMatchMessages(input, compactDshCandidates(candidates, input.tracks));
     const schema = input.segmented ? '{"episodes":[{"id":"集数id","segments":[{"id":"segment-1","matches":[{"ref":"M1","reason":"简短中文理由"}],"noMatchReason":"没有推荐时解释原因"}]}]}' : '{"episodes":[{"id":"集数id","matches":[{"ref":"M1","reason":"简短中文理由"}],"noMatchReason":"没有推荐时解释原因"}]}';
     const format = options.localModel ? '返回符合指定 JSON Schema 的对象，逐集包含原样 id、matches 数组和 noMatchReason；每条 matches 包含候选 ref 和针对该曲名及剧情的 reason。不要输出字段说明或占位文字。' : '只返回JSON：' + schema;
     return [{ role: 'system', content: '你是短剧配乐分析师。逐集判断剧情事件与候选曲名的情绪是否契合。所有 reason 和 noMatchReason 必须用简体中文写完整解释；英文曲名和人物名可保留原文，但不能用英文句子解释。reason 只写肯定推荐的理由，不得把“不推荐”“理由不足”或 noMatchReason 写进 reason；有推荐时 noMatchReason 填空字符串。候选的 ref 在本次请求中唯一，例如 M1；只从该集/该段候选中复制 ref，不能写曲名、序号、猜测的 ID 或其他集的 ref。reason 用不超过40字说明剧情与曲名的关系，只判断标题语义，不声称听过音频。' + MUSIC_RECOMMENDATION_RULE + (options.localModel ? '每段最多返回5首，只选择最契合的曲名；情绪明显相反的候选必须排除。' : '优先返回5首，确有更多同等合适候选时最多8首。') + '集号相差不超过2的两集不重复推荐同一音乐；如果确实没有合适候选，返回空 matches 并说明原因。不得编造音乐或推荐情绪相反的曲目。所有集数id、分段id必须原样返回一次。' + format }, { role: 'user', content: JSON.stringify({ episodes: referenceCandidates(candidates, candidateReferences(candidates)) }) }];
@@ -331,7 +340,7 @@ function readBatchMatches(text, candidates, options = {}, input) {
     const valid = [];
     for (const match of matches) if (!valid.some(item => item.id === match.id)) valid.push(match);
     if (options.localModel && valid.length < 5 && typeof value?.noMatchReason === 'string' && value.noMatchReason.trim() && (!hasChineseText(value.noMatchReason) || isPlaceholderNoMatch(value.noMatchReason))) errors.push('没有推荐时的原因必须用简体中文说明，不能使用占位文字。');
-    return { id: unit.id, matches: valid.slice(0,options.localModel ? 5 : 8), invalid: !!errors.length, validationError: errors.join('；').slice(0,600), noMatchReason: typeof value?.noMatchReason === 'string' && !isPlaceholderNoMatch(value.noMatchReason) ? value.noMatchReason.slice(0,300) : '' };
+    return { id: unit.id, matches: valid.slice(0, options.companyDsh ? DSH_MUSIC_TARGET : options.localModel ? 5 : 8), invalid: !!errors.length, validationError: errors.join('；').slice(0,600), noMatchReason: typeof value?.noMatchReason === 'string' && !isPlaceholderNoMatch(value.noMatchReason) ? value.noMatchReason.slice(0,300) : '' };
   };
   return candidates.map(episode => {
     const value = unique(data?.episodes, episode.id);
@@ -339,22 +348,28 @@ function readBatchMatches(text, candidates, options = {}, input) {
   });
 }
 const musicName = title => title.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
-function nearbyBlocked(episodeNumber, occupied, names) {
+function nearbyBlocked(episodeNumber, occupied, names, dsh = false) {
   const blocked = new Set();
-  for (const item of occupied) if (Math.abs(item.episodeNumber - episodeNumber) <= 2) {
+  for (const item of occupied) if (Math.abs(item.episodeNumber - episodeNumber) < (dsh ? DSH_EPISODE_WINDOW : 3)) {
+    if (dsh) for (const name of item.trackNames || []) blocked.add('title:' + dshTitle(name));
     for (const id of item.trackIds) { blocked.add(id); if (names.has(id)) blocked.add('title:' + names.get(id)); }
   }
   return blocked;
 }
 const musicAllowed = (track, blocked, names) => !blocked.has(track.id) && !blocked.has('title:' + names.get(track.id));
 const selectedIds = selection => [...new Set((selection.segments?.flatMap(segment => segment.matches) || selection.matches || []).map(match => match.id))];
-function avoidNearbyRepeats(candidates, matches, recentEpisodes, names) {
+function avoidNearbyRepeats(candidates, matches, recentEpisodes, names, dsh = false) {
   const occupied = [...recentEpisodes], updated = new Map();
   for (const episode of [...candidates].sort((a, b) => a.episodeNumber - b.episodeNumber)) {
     const selection = matches.find(item => item.id === episode.id);
-    const blocked = nearbyBlocked(episode.episodeNumber, occupied, names);
+    const blocked = nearbyBlocked(episode.episodeNumber, occupied, names, dsh);
     const clean = unit => {
-      const kept = unit.matches.filter(match => musicAllowed(match, blocked, names));
+      const kept = unit.matches.filter(match => {
+        if (!musicAllowed(match, blocked, names)) return false;
+        if (dsh) blocked.add('title:' + names.get(match.id));
+        return true;
+      });
+      if (dsh && kept.length < unit.matches.length) return { ...unit, matches: kept, deduplicated: true, noMatchReason: '已排除本集或相邻集的重复候选，符合剧情的曲目不足10首。' };
       return kept.length === unit.matches.length ? unit : { ...unit, matches: kept, deduplicated: true, noMatchReason: kept.length < 5 ? '近三集已推荐相同音乐，去重后可用曲目不足5首；可补充音乐库。' : unit.noMatchReason };
     };
     const value = selection.segments ? { ...selection, segments: selection.segments.map(clean) } : clean(selection);
@@ -411,7 +426,9 @@ async function localizeMusicReasons(input, candidates, matches, ask) {
 }
 export async function analyzeBatchMusic(body, ask, options = {}) {
   const input = validateBatchMusic(body);
-  const resume = options.companyDsh && input.segmented && body.operation === 'supplement';
+  const dsh = !!options.companyDsh;
+  const target = dsh ? DSH_MUSIC_TARGET : MIN_MUSIC_RECOMMENDATIONS;
+  const resume = dsh && body.operation === 'supplement';
   const saved = resume ? parseAll(JSON.stringify({ episodes: body.previousEpisodes }), input.episodes) : [];
   let analysis;
   if (resume) {
@@ -421,7 +438,7 @@ export async function analyzeBatchMusic(body, ask, options = {}) {
     const keywordMessages = batchKeywordMessages(input, options);
     const keywordSchema = options.localModel ? localKeywordSchema(input) : undefined;
     const keywordReply = await ask(keywordMessages, `联合分析 ${input.episodes.length} 集剧情与音乐关键词`, keywordSchema);
-    if (options.companyDsh && input.segmented && !options.localModel) {
+    if (dsh && input.segmented && !options.localModel) {
       analysis = await dshSegmentsWithRepair(keywordReply, input, ask);
     } else {
       try { analysis = parseBatchKeywords(keywordReply, input); }
@@ -439,37 +456,48 @@ export async function analyzeBatchMusic(body, ask, options = {}) {
   }
   const units = analysis.reduce((sum,episode)=>sum+(episode.segments?.length||1),0);
   const limit = options.deepseekApi || options.webModel ? Math.max(8,Math.min(20,Math.floor(240/units))) : Math.max(12,Math.min(48,Math.floor(600/units)));
-  const names = new Map(input.tracks.map(track => [track.id, musicName(track.title)]));
+  const names = new Map(input.tracks.map(track => [track.id, dsh ? dshTitle(track.title) : musicName(track.title)]));
   const excluded = new Set(options.webModel ? body.tracks.filter(track => track.excluded === true).map(track => track.id) : []);
-  const extraWindows = options.webModel ? webMusicWindowCount(input.tracks) - 1 : 0;
-  const choices = (keywords, episodeNumber, offset = 0, blocked = nearbyBlocked(episodeNumber, input.recentEpisodes, names)) => {
+  const previous = new Map();
+  if (dsh && !resume) for (const episode of body.episodes) {
+    if (Array.isArray(episode.lastMusic)) previous.set(episode.episodeNumber, episode.lastMusic.slice(0, 60));
+  }
+  const rank = dsh && createDshRanking(input.tracks.filter(track => !excluded.has(track.id)), input.customKeywords, previous);
+  const extraWindows = dsh ? Math.max(0, Math.ceil(input.tracks.length / DSH_POOL_SIZE) - 1)
+    : options.webModel ? webMusicWindowCount(input.tracks) - 1 : 0;
+  const choices = (keywords, episodeNumber, offset = 0, blocked = nearbyBlocked(episodeNumber, input.recentEpisodes, names, dsh)) => {
+    if (dsh) {
+      const start = offset * DSH_POOL_SIZE;
+      return rank(keywords, episodeNumber).slice(start, start + DSH_POOL_SIZE).filter(track => musicAllowed(track, blocked, names));
+    }
     if (options.webModel) {
       const pool = webMusicWindow(input.tracks, episodeNumber, offset).tracks.filter(track => !excluded.has(track.id) && musicAllowed(track, blocked, names));
       return batchCandidates(pool, [...keywords, ...input.customKeywords], pool.length, { emotionFirst: true, customKeywords: input.customKeywords });
     }
-    return batchCandidates(input.tracks, [...keywords, ...(options.localModel || options.companyDsh ? input.customKeywords : [])], Math.min(input.tracks.length, limit + blocked.size), { ...options, emotionFirst: options.companyDsh, customKeywords: input.customKeywords }).filter(track => musicAllowed(track, blocked, names)).slice(0, limit);
+    return batchCandidates(input.tracks, [...keywords, ...(options.localModel ? input.customKeywords : [])], Math.min(input.tracks.length, limit + blocked.size), { ...options, customKeywords: input.customKeywords }).filter(track => musicAllowed(track, blocked, names)).slice(0, limit);
   };
   const candidates = analysis.map(episode => {
     const episodeNumber = input.episodes.find(item => item.id === episode.id).episodeNumber;
     return { ...episode, episodeNumber, ...(episode.segments ? {segments:episode.segments.map(segment=>({...segment,candidates:choices(segment.keywords,episodeNumber)}))} : {candidates:choices(episode.keywords,episodeNumber)}) };
   });
-  const empty = unit => ({ id: unit.id, matches: [], noMatchReason: '音乐库没有可用曲目，请连接音乐库或检查最近使用记录。' });
+  if (dsh) prioritizeDshChoices(candidates);
+  const empty = unit => ({ id: unit.id, matches: [], noMatchReason: dsh && input.tracks.length ? '已排除近期使用和连续五集内的重复曲目，暂无可用候选。' : '音乐库没有可用曲目，请连接音乐库或检查最近使用记录。' });
   let matches = candidates.map(episode => episode.segments ? {id:episode.id,segments:episode.segments.map(empty)} : empty(episode));
   if (resume) {
     const library = new Set(input.tracks.map(track => track.id));
-    matches = matches.map((episode, index) => ({
+    const restore = (unit, previous) => {
+      if (!Array.isArray(previous?.matches)) return { ...unit, invalid: true };
+      const kept = previous.matches.filter(match => library.has(match?.id)).slice(0, target);
+      return {
+        id: unit.id, matches: kept, invalid: previous.matchStatus === 'invalid' || kept.length !== previous.matches.length,
+        noMatchReason: String(previous.noMatchReason || '').slice(0, 300),
+      };
+    };
+    matches = matches.map((episode, index) => episode.segments ? {
       ...episode,
-      segments: episode.segments.map(segment => {
-        const previous = saved[index].segments.find(item => item.id === segment.id);
-        if (!previous || !Array.isArray(previous.matches)) return { ...segment, invalid: true };
-        const kept = previous.matches.filter(match => library.has(match?.id)).slice(0, 8);
-        return {
-          id: segment.id, matches: kept, invalid: previous.matchStatus === 'invalid' || kept.length !== previous.matches.length,
-          noMatchReason: String(previous.noMatchReason || '').slice(0, 300),
-        };
-      }),
-    }));
-    matches = avoidNearbyRepeats(candidates, matches, input.recentEpisodes, names);
+      segments: episode.segments.map(segment => restore(segment, saved[index].segments.find(item => item.id === segment.id))),
+    } : restore(episode, saved[index]));
+    matches = avoidNearbyRepeats(candidates, matches, input.recentEpisodes, names, dsh);
   }
   let haltReason = '';
   const requestMatches = async (messages, stage, scopedCandidates, preserveOnFailure = false) => {
@@ -494,7 +522,7 @@ export async function analyzeBatchMusic(body, ask, options = {}) {
   });
   const applyMatches = reviewed => {
     const merge = (original, correction) => {
-      const combined = mergeMusicSelections(original, correction);
+      const combined = mergeMusicSelections(original, correction, dsh ? target : 8);
       return options.localModel ? { ...combined, matches: combined.matches.slice(0, 5) } : combined;
     };
     for (const value of reviewed) {
@@ -504,7 +532,7 @@ export async function analyzeBatchMusic(body, ask, options = {}) {
         return correction ? merge(segment, correction) : segment;
       }) } : merge(matches[at], value);
     }
-    matches = avoidNearbyRepeats(candidates, matches, input.recentEpisodes, names);
+    matches = avoidNearbyRepeats(candidates, matches, input.recentEpisodes, names, dsh);
   };
   const withCandidates = scopeUnits(candidates, unit => unit.candidates.length ? [unit] : []);
   if (!resume && withCandidates.length) {
@@ -516,18 +544,22 @@ export async function analyzeBatchMusic(body, ask, options = {}) {
     const missing = candidates.flatMap(episode => {
       const match = matches.find(item=>item.id===episode.id);
       const occupied = [...input.recentEpisodes, ...candidates.filter(other => other.id !== episode.id).map(other => ({ episodeNumber: other.episodeNumber, trackIds: selectedIds(matches.find(item => item.id === other.id)) }))];
-      const blocked = nearbyBlocked(episode.episodeNumber, occupied, names);
+      if (dsh) occupied.push({ episodeNumber: episode.episodeNumber, trackIds: selectedIds(match) });
+      const blocked = nearbyBlocked(episode.episodeNumber, occupied, names, dsh);
       const review = (unit, selection) => {
         const available = { ...unit, candidates: unit.candidates.filter(track => musicAllowed(track, blocked, names)), acceptedMatches: selection.matches, validationError: selection.deduplicated ? '相邻三集音乐重复，须选择其他候选ID。' : selection.validationError };
+        if (dsh) {
+          const remaining = target - selection.matches.length;
+          if (remaining <= 0) return [];
+          if (!resume && extraWindows && !selection.invalid && selection.noMatchReason && !selection.deduplicated && rank(unit.keywords, episode.episodeNumber).length > DSH_POOL_SIZE) return [];
+          if (!available.candidates.length) return [];
+          available.remaining = remaining;
+          available.validationError = [selection.validationError, selection.deduplicated ? '连续五集内有重复曲目，已过滤。' : '',
+            `已保留${selection.matches.length}首，仅补选${remaining}首新曲。`].filter(Boolean).join(' ');
+          return [available];
+        }
         if (options.deepseekApi && !selection.invalid && selection.noMatchReason && selection.matches.length < 5) return [];
         if (extraWindows && !resume && !selection.invalid && !selection.matches.length && selection.noMatchReason) return [];
-        if (resume) {
-          if (!needsMusicReview(available, selection) && (selection.noMatchReason || selection.matches.length >= 5)) return [];
-          const accepted = new Set(selection.matches.map(match => match.id));
-          available.candidates = available.candidates.filter(track => !accepted.has(track.id));
-          available.validationError = `已有 ${selection.matches.length} 首有效推荐，仅补充新曲，不重复已有推荐。`;
-          return available.candidates.length ? [available] : [];
-        }
         return needsMusicReview(available, selection) ? [available] : [];
       };
       if (!episode.segments) return review(episode, match);
@@ -537,37 +569,50 @@ export async function analyzeBatchMusic(body, ask, options = {}) {
     // One bounded joint repair covers invalid IDs, omissions, and short lists.
     if (missing.length) {
       options.onStage?.('review');
+      if (dsh) prioritizeDshChoices(missing);
       const messages = batchMatchMessages(input,missing,options);
-      if (options.companyDsh && input.segmented) {
-        messages[0].content += ' 只补充和纠正本轮列出的情节。根据各段 candidateRefs 选曲，曲名见本集 candidates；已通过校验的推荐由程序保留。';
+      if (dsh) {
+        messages[0].content += ' 只补充和纠正本轮列出的集或情节。软件已保留有效曲目并过滤重复曲目。仅返回各自 remaining 数量的新推荐，确实不够时写明原因。';
       } else {
         messages[0].content += options.deepseekApi || options.webModel ? ' 这是仅一次的补充与纠正：已通过校验的推荐由程序保留；请根据本次各段candidates中的ref补足，修复validationError。所有reason必须用简体中文重新写，英文曲名可保留；不要写标题、猜测的ID或其他段的ref；相邻三集不能重复。' : ' 这是音乐推荐补充与格式纠正（仅一次）：保留acceptedMatches中的有效推荐，修复validationError。逐字复制本段candidates的完整ID，不要用标题、序号或其他段候选ID；优先补足5首，候选不足则写明原因。不能复用相邻三集已经推荐的音乐。';
       }
-      const reviewed = await requestMatches(messages, `联合补充与纠正 ${missing.length} 集音乐推荐`, missing);
+      const reviewed = await requestMatches(messages, `联合补充与纠正 ${missing.length} 集音乐推荐`, missing, dsh);
       applyMatches(reviewed);
     }
   }
   const extraEvaluated = new Map();
+  // Allow one fresh pool for partial DSH lists, without scanning thousands of
+  // weak alternatives just to fill the last slot. Empty scenes keep advancing.
+  const extended = new Set();
   for (let offset = 1; offset <= extraWindows && !haltReason; offset++) {
     const byId = new Map(matches.map(episode => [episode.id, episode]));
     const pending = scopeUnits(candidates, (unit, episode) => {
       const current = byId.get(episode.id);
       const selection = current.segments?.find(segment => segment.id === unit.id) || current;
-      return selection.matches.length || selection.invalid ? [] : [unit];
+      if (selection.invalid) return [];
+      if (dsh && selection.matches.length < target && !extended.has(unit)) return [unit];
+      return selection.matches.length ? [] : [unit];
     });
     if (!pending.length) break;
     const occupied = candidates.map(episode => ({ id: episode.id, episodeNumber: episode.episodeNumber, trackIds: selectedIds(byId.get(episode.id)) }));
     const next = pending.flatMap(episode => {
-      const blocked = nearbyBlocked(episode.episodeNumber, [...input.recentEpisodes, ...occupied.filter(other => other.id !== episode.id)], names);
+      const blocked = nearbyBlocked(episode.episodeNumber, [...input.recentEpisodes, ...occupied.filter(other => dsh || other.id !== episode.id)], names, dsh);
       return scopeUnits([episode], unit => {
         const pool = choices(unit.keywords, episode.episodeNumber, offset, blocked);
         if (!pool.length) return [];
         extraEvaluated.set(unit, (extraEvaluated.get(unit) || 0) + pool.length);
+        if (dsh) {
+          const current = byId.get(episode.id);
+          const selection = current.segments?.find(segment => segment.id === unit.id) || current;
+          if (selection.matches.length) extended.add(unit);
+          return [{ ...unit, candidates: pool, remaining: target - selection.matches.length }];
+        }
         return [{ ...unit, candidates: pool }];
       });
     });
     if (!next.length) continue;
     options.onStage?.('review');
+    if (dsh) prioritizeDshChoices(next);
     const messages = batchMatchMessages(input, next, options);
     messages[0].content += ' 这是同一剧情的新一批候选。只匹配本轮列出的集数和情节，并仅使用本轮候选编号。';
     applyMatches(await requestMatches(messages, `顺延匹配 ${next.length} 集本地音乐 · 第 ${offset + 1}/${extraWindows + 1} 批候选`, next, true));
@@ -576,7 +621,7 @@ export async function analyzeBatchMusic(body, ask, options = {}) {
   const finish = (candidate, match) => {
     const invalid = (options.deepseekApi || options.webModel) && match.invalid && (!match.matches.length || match.requestFailed);
     const evaluated = candidate.candidates.length + (extraEvaluated.get(candidate) || 0);
-    const shortfall = musicShortfall(match, evaluated);
+    const shortfall = dsh && !evaluated && match.noMatchReason ? match.noMatchReason : musicShortfall(match, evaluated, target);
     const exhausted = extraWindows && !haltReason && evaluated && !match.matches.length;
     return {
       id: match.id, matches: match.matches, evaluated,
@@ -584,13 +629,13 @@ export async function analyzeBatchMusic(body, ask, options = {}) {
       noMatchReason: match.requestFailed ? match.noMatchReason : invalid ? '模型未按要求返回音乐列表，请重新匹配本集。' : exhausted ? `已筛完 ${evaluated} 首可用候选，仍未找到合适音乐。${match.noMatchReason}` : shortfall,
       warning: match.requestFailed ? match.validationError : match.invalid
         ? (options.deepseekApi || options.webModel) && match.validationError ? `推荐校验未通过：${match.validationError.slice(0,220)}` : '模型返回的无效推荐已过滤，有效音乐已保留；可重新匹配本集。'
-        : match.deduplicated ? '已避开相邻三集重复推荐的音乐。' : '',
+        : match.deduplicated ? (dsh ? '已避开连续五集内重复的候选音乐。' : '已避开相邻三集重复推荐的音乐。') : '',
     };
   };
   return { ...(haltReason ? { haltReason } : {}), episodes: analysis.map(episode => {
     const candidate = candidates.find(item=>item.id===episode.id), match = matches.find(item=>item.id===episode.id);
     const segments = candidate.segments?.map(segment=>({...segment,...finish(segment,match.segments.find(item=>item.id===segment.id)),candidates:undefined}));
     const details = segments ? {segmented:true,segments,matches:[...new Map(segments.flatMap(segment=>segment.matches).map(match=>[match.id,match])).values()],evaluated:segments.reduce((sum,segment)=>sum+segment.evaluated,0),noMatchReason:segments.every(segment=>!segment.matches.length)?'各段已分别分析，暂未找到合适音乐；请查看每段原因。':''} : finish(candidate,match);
-    return {id:episode.id,value:{analysis:{summary:episode.summary,keywords:episode.keywords},...details,total:input.tracks.length}};
+    return {id:episode.id,value:{analysis:{summary:episode.summary,keywords:episode.keywords},...details,...(dsh ? {recommendationTarget:target} : {}),total:input.tracks.length}};
   }) };
 }

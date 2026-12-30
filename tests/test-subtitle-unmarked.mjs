@@ -58,7 +58,7 @@ Lucía: Estoy aquí. Gracias, José.`;
 test('explicit Chinese selection and pure Chinese batch auto remain available', () => {
   assert(splitScript(bilingual, 'zh').some(line => line.text.includes('小姐')));
   const script = '第1集\n小明：你好！\n小红：请进。';
-  assert.deepEqual(texts(batch(script)), ['你好!', '请进.']);
+  assert.deepEqual(texts(batch(script)), ['你好', '请进']);
   assert.deepEqual(batch(script, 'en'), []);
 });
 
@@ -70,6 +70,6 @@ test('explicit language markers continue to exclude unmarked rows', () => {
 test('episode titles with colons are context rather than dialogue in either language', () => {
   assert.deepEqual(texts(splitScript('第1集: An airport reunion\nJACK: Hello.')), ['Hello.']);
   const script='第1集 相遇：标题说明\n小明：你好。';
-  assert.deepEqual(texts(batch(script,'zh')),['你好.']);
-  assert.deepEqual(texts(batch(script)),['你好.']);
+  assert.deepEqual(texts(batch(script,'zh')),['你好']);
+  assert.deepEqual(texts(batch(script)),['你好']);
 });

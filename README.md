@@ -1,12 +1,12 @@
 # XM剪辑台
 
-**1.7.0** 新增视频修复，累计更新双版导出、字幕轨定位、草稿扫描、工作空间、网页配乐和本地 Ollama。详见 [1.7.0 更新说明](CHANGELOG-1.7.0.md)。
+**1.7.5 源码**新增剪映 MCP、指令剪辑、整集自动配乐和自定义字幕替换。详见 [1.7.5 更新说明](CHANGELOG-1.7.5.md)。
 
 **把剧本、字幕、音乐和剪映常用工具放进一个工作台。**
 
 XM剪辑台面向短剧剪辑与批量制作：粘贴剧本，整理中文／英文／西语台词，按整篇或不同情节分析配乐，在本地音乐库里找合适的音乐，或交给 Suno 生成，再继续完成样片水印和剪映工程处理。
 
-[下载安装](https://github.com/KDHRBm/XM-Editing-Studio/releases/latest) · [更新说明](CHANGELOG-1.7.0.md) · [查看源码](app) · [参与开发](CONTRIBUTING.md) · [反馈问题](https://github.com/KDHRBm/XM-Editing-Studio/issues)
+[下载安装](https://github.com/KDHRBm/XM-Editing-Studio/releases/latest) · [更新说明](CHANGELOG-1.7.5.md) · [查看源码](app) · [参与开发](CONTRIBUTING.md) · [反馈问题](https://github.com/KDHRBm/XM-Editing-Studio/issues)
 
 ## 剪辑台能做什么
 
@@ -143,7 +143,7 @@ XM剪辑台面向短剧剪辑与批量制作：粘贴剧本，整理中文／英
 
 历史 `v1.3.0` 标签保留原始发布记录，`v1.3.0-source` 标签对应首次公开源码快照；后续源码修订请使用 `main` 分支。程序安装包与源码是不同交付物。
 
-**1.7.0 完整安装包**包含此前累计改进，安装后无需再叠加旧更新包。`v1.7.0` 标签对应本次发布源码。
+**1.7.0 完整安装包**包含此前累计改进，安装后无需再叠加旧更新包。`v1.7.5` 标签对应新版源码。
 
 ## 验证与来源
 

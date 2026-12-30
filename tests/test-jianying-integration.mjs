@@ -159,7 +159,7 @@ test('subtitle tools expose draft punctuation restoration with explicit backup a
     const panel = nodes(tree, node => node.props.id === 'jy-subtitles')[0];
     const button = nodes(panel, node => node.type === 'button' && textOf(node) === '检查并还原标准标点')[0];
     assert(button); assert.equal(button.props.disabled, true, 'No operation before a draft directory and ready engine');
-    assert.match(textOf(panel), /完全退出剪映/); assert.match(textOf(panel), /自动备份/);
+    assert.match(textOf(panel), /还原标点和拆分会自动关闭剪映/); assert.match(textOf(panel), /自动备份/);
     assert.match(textOf(panel), /重新打开草稿/);
     await button.props.onClick(); assert.equal(calls[0][0], 'restore_punctuation');
   } finally { delete globalThis.blackObsidian; }

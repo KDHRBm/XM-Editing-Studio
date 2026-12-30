@@ -77,3 +77,29 @@ test('queuing Suno uses the generation model and preserves the independent saved
     assert.equal(requests.length, 0, 'queuing must not call either website or Suno');
   } finally { globalThis.blackObsidian = oldApi; }
 });
+
+test('Suno style persists per script, stays with queued jobs and resets on new or cleared scripts', async () => {
+  const style = '国产玄幻修仙短剧，国风动漫，古筝与竹笛';
+  const field = () => find(render(), '整体音乐风格');
+  assert.equal(field().props.value, '');
+  field().props.onChange({ target: { value: style } });
+  assert.equal(field().props.value, style);
+  assert.equal(library(render()).props.input.hint, '');
+  const reloaded = await load('style-reload');
+  assert.equal(reloaded.useScriptProjects().project.draft.sunoStyle, style);
+  const original = ui.useScriptProjects().project.id;
+  await nodes(render()).find(n => n.type === 'button' && textOf(n) === '加入队列').props.onClick();
+  const queued = captured.queue[0];
+  assert.equal(queued.hint, style);
+  assert.equal(queued.script, script);
+  ui.useScriptProjects().add();
+  assert.equal(field().props.value, '');
+  ui.useScriptProjects().change({ script, sunoStyle: '现代都市' });
+  ui.useScriptProjects().close(original);
+  const item = ui.useScriptProjects().history.find(item => item.draft.sunoStyle === style);
+  ui.useScriptProjects().restore(item.id);
+  assert.equal(field().props.value, style);
+  ui.useScriptProjects().clearCurrent();
+  assert.equal(field().props.value, '');
+  assert.equal(queued.hint, style);
+});

@@ -1,3 +1,4 @@
+import { DSH_MUSIC_TARGET, DSH_EPISODE_WINDOW, DSH_POOL_SIZE } from '../shared/music-recommendation-policy.mjs';
 import { batchUsageTotals, needsMusicSupplement, exportBatchResults, hasIncompleteMusic } from '../shared/batch-results.mjs';
 import { MusicUsageHistory } from './MusicUsageHistory.jsx';
 import { BATCH_TEXT_LIMIT, BATCH_PROJECT_LIMIT, splitEpisodes, batchSubtitleLines } from '../shared/batch-analysis.mjs';
@@ -7,6 +8,8 @@ import { CloseNavIcon, PauseNavIcon } from './NavigationIcons.jsx';
 import { protectPunctuation } from '../electron/period-clipboard.mjs';
 import { Pagination } from './Pagination.jsx';
 import { MusicDragButton } from './MusicDragButton.jsx';
+import { BatchScore } from './BatchScore.jsx';
+import { SubtitleReplacementEditor, useSubtitleReplacements } from './SubtitleReplacements.jsx';
 import { musicUsage } from './MusicUsage.mjs';
 import { subtitleClipboardError } from '../shared/period-text.mjs';
 import { watchMusicCatalog } from '../shared/music-catalog-state.mjs';
@@ -70,6 +73,7 @@ function DramaPicker({ id, label, projects, tasks, activeProjectId, disabled, de
   </div>;
 }
 function TaskDialog({ task, preserve, catalog, busy, analyzerName, webAnalysis, previousTask, nextTask, position, total, onNavigate, onClose, onRetry, onSupplement }) {
+  const replacementRules = useSubtitleReplacements();
   const dialog = i.useRef(null);
   const body = i.useRef(null), copyLock = i.useRef(false), retryLock = i.useRef(false);
   const [tab, setTab] = i.useState('subtitles'), [feedback, setFeedback] = i.useState({}), [drafts, setDrafts] = i.useState({});
@@ -81,9 +85,14 @@ function TaskDialog({ task, preserve, catalog, busy, analyzerName, webAnalysis, 
   const options = drafts[task.id] || { segmented: !!task.settings.segmented, segmentCount: task.settings.segmentCount || 3, analysisMode:task.settings.analysisMode || 'standard' };
   const changeOptions = patch => setDrafts(values => ({ ...values, [task.id]: { ...options, ...patch } }));
   const analyzing = task.status === 'analyzing';
+  const scoreKey = i.useMemo(()=>JSON.stringify([task.id, task.settings.subtitleLanguage,
+    (task.result?.segments?.length ? task.result.segments : [task.result]).map(s=>[s?.startLine,s?.endLine,s?.matches?.map(m=>m.id)])
+  ]),[task.id,task.settings.subtitleLanguage,task.result]);
   const usage = i.useSyncExternalStore(musicUsage.subscribe, musicUsage.snapshot);
-  const extraction = i.useMemo(() => { try { return { lines: batchSubtitleLines(task, preserve) }; } catch (err) { return { lines: [], error: err.message }; } }, [task.script, task.settings.subtitleLanguage, preserve]);
+  const extraction = i.useMemo(() => { try { return { lines: batchSubtitleLines(task, replacementRules) }; } catch (err) { return { lines: [], error: err.message }; } }, [task.script, task.settings.subtitleLanguage, replacementRules]);
   const subtitleText = extraction.lines.map(line => line.text).join('\n');
+  const chineseSubtitles = task.settings.subtitleLanguage === 'zh' || extraction.lines[0]?.language === 'zh';
+  const protectClipboard = preserve && !chineseSubtitles;
   // Native AI pages hide behind modal dialogs. Yield the top layer for the
   // entire web retry, retaining the selected episode and music tab for return.
   i.useEffect(() => {
@@ -96,7 +105,7 @@ function TaskDialog({ task, preserve, catalog, busy, analyzerName, webAnalysis, 
     if (copyLock.current) return;
     copyLock.current = true; setCopying(true); setNotice('');
     try {
-      const result = await copyBatchSubtitles(subtitleText, preserve);
+      const result = await copyBatchSubtitles(subtitleText, protectClipboard);
       setNotice(`已完整复制 ${result.copiedLines || extraction.lines.length} 行字幕${result.clipboardProtected ? '，标点已按剪映兼容方式保护' : ''}。可直接到剪映粘贴。${result.warning || ''}`);
     } catch (err) { setError(subtitleClipboardError(err)); }
     finally { copyLock.current = false; setCopying(false); }
@@ -117,10 +126,11 @@ function TaskDialog({ task, preserve, catalog, busy, analyzerName, webAnalysis, 
     <header className="bos-batch-dialog-heading"><div><span className="bos-script-eyebrow">EPISODE {task.episodeNumber}</span><h2 id="bos-batch-dialog-title">{task.title}</h2><p>{task.status === 'complete' && hasInvalidMusic(task.result) ? '配乐待重试' : statuses[task.status]} · {task.analyzer || analysisName(task.settings.analyzerKey.split('::').at(-1))}</p></div><button type="button" className="bos-batch-dialog-close" aria-label="关闭任务详情" onClick={onClose}>×</button></header>
     <div className="bos-batch-dialog-tabs" role="group" aria-label="查看任务内容"><button type="button" aria-pressed={tab === 'subtitles'} onClick={() => setTab('subtitles')}>整理字幕 · {extraction.lines.length} 行</button><button type="button" aria-pressed={tab === 'music'} onClick={() => setTab('music')}>本地音乐推荐 · {task.result?.matches?.length || 0} 首</button><button type="button" aria-pressed={tab === 'script'} onClick={() => setTab('script')}>原剧本</button></div>
     <div className="bos-batch-dialog-body" ref={body}>
+      {task.result && <div hidden={tab !== 'music'}><BatchScore key={scoreKey} task={task} catalog={catalog} disabled={analyzing || submitting}/></div>}
       {(task.error || error || extraction.error) && <p role="alert" className="bos-script-warning">{error || extraction.error || task.error}</p>}{notice && <p role="status" className="bos-script-message">{notice}</p>}
-      {tab === 'subtitles' && <><div className="bos-script-actions"><span>{preserve ? '字幕标点保留已开启' : '标点保护已关闭'} · 此设置独立于工作空间</span><div className="bos-script-actions"><button type="button" disabled={!subtitleText || copying} aria-busy={copying} className="bos-script-primary" onClick={copySubtitles}>{copying ? '正在复制…' : '复制到剪映'}</button><button type="button" disabled={!subtitleText} onClick={() => download(subtitleText, `${task.title}-字幕.txt`)}>导出 TXT</button></div></div><pre className="bos-batch-subtitle-text">{subtitleText || '没有识别到所选语言的台词。请检查“角色：台词”格式，或更改字幕语言后重新导入。'}</pre></>}
+      {tab === 'subtitles' && <><div className="bos-script-actions"><span>{chineseSubtitles ? '中文字幕已去除标点' : protectClipboard ? '字幕标点保留已开启' : '标点保护已关闭'}</span><div className="bos-script-actions"><button type="button" disabled={!subtitleText || copying} aria-busy={copying} className="bos-script-primary" onClick={copySubtitles}>{copying ? '正在复制…' : '复制到剪映'}</button><button type="button" disabled={!subtitleText} onClick={() => download(subtitleText, `${task.title}-字幕.txt`)}>导出 TXT</button></div></div><pre className="bos-batch-subtitle-text">{subtitleText || '没有识别到所选语言的台词。请检查“角色：台词”格式，或更改字幕语言后重新导入。'}</pre></>}
       {tab === 'music' && analyzing && <p role="status" className="bos-script-message">正在为本集重新分析{task.settings.segmented ? '多段' : '整段'}音乐…{task.result ? '完成前保留上次推荐。' : ''}</p>}
-      {tab === 'music' && <>{task.result ? <><h3>本集配乐思路</h3><small>{task.result.analysisMode === 'targeted' ? '目录优选 · 每段 3 首（试验）' : task.settings.analysisMode === 'fast' ? '快速联合 · 每段 1 首' : '标准推荐 · 每段 5–8 首'}</small><p>{task.result.analysis.summary}</p><div className="bos-library-keywords">{task.result.analysis.keywords.map(word => <span key={word}>{word}</span>)}</div>
+      {tab === 'music' && <>{task.result ? <><h3>本集配乐思路</h3><small>{task.result.recommendationTarget === DSH_MUSIC_TARGET ? `公司 DSH · 每${task.result.segments ? '段' : '集'} ${DSH_MUSIC_TARGET} 首候选 · 连续 ${DSH_EPISODE_WINDOW} 集去重` : task.result.analysisMode === 'targeted' ? '目录优选 · 每段 3 首（试验）' : task.settings.analysisMode === 'fast' ? '快速联合 · 每段 1 首' : '标准推荐 · 每段 5–8 首'}</small><p>{task.result.analysis.summary}</p><div className="bos-library-keywords">{task.result.analysis.keywords.map(word => <span key={word}>{word}</span>)}</div>
         {(task.result.segments || [{ id: 'whole', title: '整集配乐', ...task.result.analysis, ...task.result }]).map((section,index) => <section className="bos-batch-music-section" key={section.id}>
           {task.result.segments && <><h3>第 {index+1} 段 · {section.title}</h3><small>原剧本第 {section.startLine}–{section.endLine} 行 · 已评估 {section.evaluated ?? 0} 首候选</small><p>{section.summary}</p><div className="bos-library-keywords">{section.keywords.map(word => <span key={word}>{word}</span>)}</div></>}
           {section.warning && <p className="bos-script-warning">{section.warning}</p>}
@@ -149,6 +159,7 @@ function TaskDialog({ task, preserve, catalog, busy, analyzerName, webAnalysis, 
   </dialog>;
 }
 export function BatchAnalysis({ active, providers, onNavigate }) {
+  const replacementRules = useSubtitleReplacements();
   setBatchProviders(providers);
   const state = useBatchAnalysis(), models = batchAnalyzers(providers);
   const [draftTexts, setDraftTexts] = i.useState({}), [dramaName, setDramaName] = i.useState(''), [projectViews, setProjectViews] = i.useState({}), [projectPending, setProjectPending] = i.useState(false), [error, setError] = i.useState(''), [notice, setNotice] = i.useState(''), [selected, setSelected] = i.useState(''), [confirmClear, setConfirmClear] = i.useState(false);
@@ -176,7 +187,8 @@ export function BatchAnalysis({ active, providers, onNavigate }) {
   const selectMode = analysisMode => { setSettings(value=>({...value,analysisMode,...(analysisMode === 'targeted' ? {segmented:true,segmentCount:6} : {})})); try { localStorage.setItem(PREFERENCES,JSON.stringify({...preferences(),analysisMode})); } catch { setError('推荐数量无法保存，当前选择仍有效。'); } };
   const canSupplement = task => {
     const provider = models.find(model => model.key === task.settings.analyzerKey)?.provider;
-    if (provider?.webId === 'dsh') return !!task.result?.segments?.length && (needsMusicSupplement(task) || task.status === 'complete' && hasInvalidMusic(task.result));
+    if (provider?.webId === 'dsh') return !!task.result?.analysis && task.status === 'complete' &&
+      (hasInvalidMusic(task.result) || (task.result.segments || [task.result]).some(unit => (unit.matches?.length || 0) < DSH_MUSIC_TARGET));
     return ['deepseek', 'deepseek-relay'].includes(provider?.protocol) && needsMusicSupplement(task);
   };
   const deepseek = models.find(item => webAnalyzer(item)?.provider.webId === 'deepseek');
@@ -330,7 +342,8 @@ export function BatchAnalysis({ active, providers, onNavigate }) {
   const exportResults = (project,tasks,format) => {const data=exportBatchResults(project.name,tasks);download(format==='json'?data.json:data.markdown,project.name+'-配乐分析.'+(format==='json'?'json':'md'),format==='json'?'application/json':'text/markdown;charset=utf-8');};
   if (!active) return <BatchProgressCard state={state} providers={providers} onNavigate={onNavigate} />;
   return <section className="bos-script bos-batch" aria-labelledby="bos-batch-title">
-    <div className="bos-batch-preserve"><div><strong>字幕标点保留</strong><small>默认开启 · 同步启用剪映标点保留，复制时保护逗号、句号和省略号 · 本页独立设置</small></div><button type="button" role="switch" aria-label="跑量字幕标点保留" aria-checked={preserve} className="bos-batch-switch" onClick={() => setPreserve(value => !value)}><span aria-hidden="true" />{preserve ? '已开启' : '已关闭'}</button></div>
+    <div className="bos-batch-preserve"><div><strong>字幕标点保留</strong><small>适用于英文和西语字幕 · 本页独立设置</small></div><button type="button" role="switch" aria-label="跑量字幕标点保留" aria-checked={preserve} className="bos-batch-switch" onClick={() => setPreserve(value => !value)}><span aria-hidden="true" />{preserve ? '已开启' : '已关闭'}</button></div>
+    <SubtitleReplacementEditor rules={replacementRules} />
     <header className="bos-script-heading"><div><span className="bos-script-eyebrow">BATCH ANALYSIS</span><h2 id="bos-batch-title">多集一起分析，按集独立整理。</h2><p>粘贴剧本即可开始。字幕在本机整理，AI 联合分析剧情并匹配本地音乐。</p></div><span className="bos-script-badge">{state.tasks.filter(task => task.status === 'complete').length} / {state.tasks.length} 集已完成</span></header>
     {(error || state.error) && <p role="alert" className="bos-script-alert">{error || state.error}</p>}{notice && <p role="status" className="bos-script-message">{notice}</p>}
     <section className="bos-script-panel bos-batch-input"><div className="bos-script-section-title bos-batch-project-heading"><h3>粘贴多集剧本</h3>{projectSelect('剧本输入区切换剧目')}</div>
@@ -339,7 +352,7 @@ export function BatchAnalysis({ active, providers, onNavigate }) {
       <div className="bos-batch-input-tabs" role="tablist" aria-label="剧本分析流程"><button type="button" role="tab" id="bos-batch-tab-input" aria-selected={inputTab === 'input'} aria-controls="bos-batch-panel-input" onClick={() => setInputTab('input')}>剧本分析</button><button type="button" role="tab" id="bos-batch-tab-deepseek" aria-selected={inputTab === 'deepseek'} aria-controls="bos-batch-panel-deepseek" onClick={() => setInputTab('deepseek')}>DeepSeek 分析结果</button></div>
       {inputTab === 'input' ? <div id="bos-batch-panel-input" role="tabpanel" aria-labelledby="bos-batch-tab-input">
       <div className="bos-batch-settings"><label><span>分析模型</span><select aria-label="跑量剪辑流模型" disabled={busy} value={model.key} onChange={event => selectAnalyzer(event.target.value)}>{models.map(item => <option value={item.key} key={item.key}>{item.label || `${item.model} · ${item.provider.protocol === "ollama" ? "本地部署" : item.provider.name}`}</option>)}</select></label><label><span>字幕语言</span><select aria-label="跑量字幕语言" disabled={busy} value={settings.subtitleLanguage} onChange={event => setSettings(value => ({ ...value, subtitleLanguage: event.target.value }))}><option value="auto">自动识别</option><option value="zh">中文</option><option value="en">英文</option><option value="es">西语</option></select></label><div className="bos-batch-model-tools">{webAnalyzer(model) ? <button type="button" onClick={() => openWebAnalyzer(model)}>登录 {analysisName(model)} ↗</button> : <button type="button" onClick={() => onNavigate('providers')}>管理分析连接 ↗</button>}</div></div>
-      <div className="bos-batch-segment-settings">{supportsFast && <label><span>推荐数量</span><select aria-label="DeepSeek 推荐数量" disabled={busy} value={settings.analysisMode} onChange={event=>selectMode(event.target.value)}><option value="standard">标准推荐 · 每段 5–8 首</option><option value="targeted">目录优选 · 每段 3 首（试验）</option><option value="fast">快速联合 · 每段 1 首</option></select></label>}<label><span>配乐分析方式</span><select aria-label="跑量配乐分析方式" disabled={busy} value={settings.segmented ? 'segments' : 'whole'} onChange={event => setSettings(value => ({ ...value, segmented: event.target.value === 'segments' }))}><option value="whole">每集整篇推荐</option><option value="segments">每集分析多段音乐</option></select></label>{settings.segmented && <label><span>每集最多情节数</span><select aria-label="每集配乐段数" disabled={busy} value={settings.segmentCount} onChange={event => setSettings(value => ({ ...value, segmentCount: Number(event.target.value) }))}>{[2,3,4,5,6].map(n => <option key={n} value={n}>{n} 段</option>)}</select></label>}<small>根据真实剧情与情绪转折分段，场次编号仅供参考；{effectiveSettings.analysisMode === 'targeted' ? '每段目标 3 首，目录优先，全部备选避开邻集重复；不足可仅补缺项，关闭思考。' : effectiveSettings.analysisMode === 'fast' ? '每段选 1 首，最多 20 集一次完成，关闭思考。' : '每段优先推荐 5–8 首本地音乐。'}</small></div>
+      <div className="bos-batch-segment-settings">{supportsFast && <label><span>推荐数量</span><select aria-label="DeepSeek 推荐数量" disabled={busy} value={settings.analysisMode} onChange={event=>selectMode(event.target.value)}><option value="standard">标准推荐 · 每段 5–8 首</option><option value="targeted">目录优选 · 每段 3 首（试验）</option><option value="fast">快速联合 · 每段 1 首</option></select></label>}<label><span>配乐分析方式</span><select aria-label="跑量配乐分析方式" disabled={busy} value={settings.segmented ? 'segments' : 'whole'} onChange={event => setSettings(value => ({ ...value, segmented: event.target.value === 'segments' }))}><option value="whole">每集整篇推荐</option><option value="segments">每集分析多段音乐</option></select></label>{settings.segmented && <label><span>每集最多情节数</span><select aria-label="每集配乐段数" disabled={busy} value={settings.segmentCount} onChange={event => setSettings(value => ({ ...value, segmentCount: Number(event.target.value) }))}>{[2,3,4,5,6].map(n => <option key={n} value={n}>{n} 段</option>)}</select></label>}<small>根据真实剧情与情绪转折分段，场次编号仅供参考；{effectiveSettings.analysisMode === 'targeted' ? '每段目标 3 首，目录优先，全部备选避开邻集重复；不足可仅补缺项，关闭思考。' : effectiveSettings.analysisMode === 'fast' ? '每段选 1 首，最多 20 集一次完成，关闭思考。' : model.provider.webId === 'dsh' ? `检索全库，每${settings.segmented ? '段' : '集'}每轮最多评估 ${DSH_POOL_SIZE} 首，优选 ${DSH_MUSIC_TARGET} 首。连续 ${DSH_EPISODE_WINDOW} 集去重，重新分析优先换歌。` : '每段优先推荐 5–8 首本地音乐。'}</small></div>
       <label><span className="bos-visually-hidden">多集完整剧本</span><textarea aria-label="多集完整剧本" rows={7} maxLength={BATCH_TEXT_LIMIT} disabled={importBusy} value={text} onChange={event => setText(event.target.value)} placeholder={'第1集 重逢\n[EN] JACK: We meet again.\n\n第2集 真相\n[EN] MIA: Tell me the truth.\n\n粘贴后自动识别全部集数，并联合分析本地配乐。'} /></label>
       <div className="bos-script-actions"><small>{text.length.toLocaleString()} / 1,000,000 字符 · 单集不超过 3 万字符</small><button type="button" disabled={!text.trim() || !requestedName || importBusy || !state.loaded} onClick={() => importAndAnalyze(text)}>立即识别并分析</button></div>
       <p className="bos-script-footnote">标题独占一行，支持“第1集”“第一集”“EP01”“Episode 1”。同一批多集一起分析；{effectiveSettings.analysisMode === 'targeted' ? '目录优选按最多 20 集 / 6 万字符分组，先分段再选曲；缺项保留，可单独补选。' : effectiveSettings.analysisMode === 'fast' ? '快速联合模式按最多 20 集 / 6 万字符分组，每段 1 首。' : '标准模式按最多 12 集 / 6 万字符分组，多段模式每批最多规划 24 个情节。'}网页模型需先登录，API 模型使用已配置连接。每次 API 分析按服务商规则使用额度。</p>

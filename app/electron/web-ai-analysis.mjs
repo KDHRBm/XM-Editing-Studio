@@ -76,7 +76,8 @@ export function createWebAnalysis({ driver, notify, copy, now = Date.now, delay 
             check(task);
             checkPageFailure(value);
             if (value.state === 'sent') lastAutoInputAt = now();
-            update({ message: value.state === 'sent' ? '等待网页回答，完成后自动接回配乐流程。' : value.message || '请在网页点击发送，回答完成后会自动读取。' });
+            const waiting = task.cut ? '等待公司 DSH 回答，完成后自动接回剪辑方案。' : '等待网页回答，完成后自动接回配乐流程。';
+            update({ message: value.state === 'sent' ? waiting : value.message || '请在网页点击发送，回答完成后会自动读取。' });
           }
           if (requiresPaste) {
             await delay(1500);
@@ -85,7 +86,7 @@ export function createWebAnalysis({ driver, notify, copy, now = Date.now, delay 
           const result = await runPage(task, { command: 'read', prompt, token });
           check(task);
           checkPageFailure(result);
-          const candidates = (result.texts || []).map(text => webTaskResult(text, token)).filter(Boolean);
+          const candidates = (result.texts || []).map(text => webTaskResult(text, token, false, task.payloadKeys)).filter(Boolean);
           const candidate = candidates.at(-1) || '';
           stableCount = candidate && candidate === stable && !result.busy ? stableCount + 1 : 0;
           stable = candidate;
@@ -105,29 +106,36 @@ export function createWebAnalysis({ driver, notify, copy, now = Date.now, delay 
     }
     throw new Error('网页分析等待超时。请检查登录、额度及网页提示后重试。');
   }
+  async function run(request, cut = false) {
+    if (current) throw new Error('已有网页分析任务，请先完成或中断当前任务。');
+    if (!request || typeof request.id !== 'string' || !/^[a-zA-Z0-9-]{8,80}$/.test(request.id)) throw new Error('网页任务标识无效。');
+    webAIProvider(request.provider);
+    const task = { id: request.id, provider: request.provider, manualWeb: request.provider === 'deepseek' && request.manualWeb === true, manualOnly: webAIProvider(request.provider).manualOnly === true, cancelled: false };
+    current = task;
+    try {
+      if (cut) {
+        task.cut = true;
+        task.payloadKeys = ['keep', 'remove', 'black', 'silence', 'minBlack', 'minSilence', 'speed', 'volume', 'unsupported'];
+      }
+      const result = cut ? await ask(task, request.messages, '自动剪辑指令')
+        : await analyzeWithWeb(request.purpose, request.input, (messages, stage) => ask(task, messages, stage), { companyDsh: task.provider === 'dsh' });
+      check(task);
+      return result;
+    }
+    catch (error) { throw new Error((error.message || '网页分析失败。').replaceAll('Gemini', webAIProvider(task.provider).name)); }
+    finally { if (current === task) { current = null; notify(null); } }
+  }
   return {
     snapshot,
-    async run(request) {
-      if (current) throw new Error('已有网页分析任务，请先完成或中断当前任务。');
-      if (!request || typeof request.id !== 'string' || !/^[a-zA-Z0-9-]{8,80}$/.test(request.id)) throw new Error('网页任务标识无效。');
-      webAIProvider(request.provider);
-      const task = { id: request.id, provider: request.provider, manualWeb: request.provider === 'deepseek' && request.manualWeb === true, manualOnly: webAIProvider(request.provider).manualOnly === true, cancelled: false };
-      current = task;
-      try {
-        const result = await analyzeWithWeb(request.purpose, request.input, (messages, stage) => ask(task, messages, stage), { companyDsh: task.provider === 'dsh' });
-        check(task);
-        return result;
-      }
-      catch (error) { throw new Error((error.message || '网页分析失败。').replaceAll('Gemini', webAIProvider(task.provider).name)); }
-      finally { if (current === task) { current = null; notify(null); } }
-    },
+    run: request => run(request),
+    runCut: (id, messages) => run({ id, provider: 'dsh', messages }, true),
     async action(id, action, value) {
       if (!current || current.id !== id) { if (action === 'cancel') return null; throw new Error('网页分析任务已结束。'); }
       if (action === 'cancel') { current.cancelled = true; current.cancelWait?.(); update({ message: '正在中断；网页已发送的对话可在官网保留。' }); return null; }
       if (action === 'copy') { current.manualMode = true; return copy(current.prompt); }
       if (action === 'import') {
         if (current.manualWeb && !current.requiresPaste) throw new Error('请等待音乐匹配提示词出现，再粘贴音乐推荐回答。');
-        const result = webTaskResult(value, current.token, true);
+        const result = webTaskResult(value, current.token, true, current.payloadKeys);
         if (!result) throw new Error('没有找到本次任务的完整 JSON 结果，请粘贴完整回答。');
         if (current.manualWeb) update({ manualResult: result, requiresPaste: false, message: '已接收音乐推荐，正在校验曲目与推荐理由。' });
         else current.manualResult = result;

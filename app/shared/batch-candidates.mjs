@@ -11,9 +11,10 @@ const families = [
   ['电子','合成器','synth','electronic'],['黑帮','黑手党','豪门','mafia','gangster'],
 ];
 const normalize = text => text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+export { normalize as normalizeMusicText };
 const includes = (text, term) => /\p{Script=Han}/u.test(term) ? text.includes(term) : ` ${text} `.includes(` ${term} `);
 const titleFamily = text => normalize(text).replace(/\b\d+\b/g, '').trim();
-export function batchCandidates(tracks, keywords, limit = 40, options = {}) {
+export function scoreMusicCandidates(tracks, keywords, options = {}) {
   const emotionFirst = options.localModel || options.emotionFirst === true;
   const exact = [...new Set(keywords.map(normalize))];
   const expanded = new Set(exact.flatMap(word => word.split(' ').filter(word => word.length > 1)));
@@ -25,15 +26,19 @@ export function batchCandidates(tracks, keywords, limit = 40, options = {}) {
   const primaryTerms = primary ? [primary, ...families.filter(family => family.some(term => includes(primary, term))).flat()] : [];
   const weights = new Map([...exact, ...expanded].map(word => [word, emotionFirst ? musicKeywordWeight(word) : 1]));
   const preferred = emotionFirst ? (options.customKeywords || []).map(normalize) : [];
-  const scored = tracks.map((track, index) => {
-    const title = normalize(track.title);
+  return tracks.map((track, index) => {
+    const title = options.dshLabels?.get(track.id) ?? normalize(track.title);
     const weight = word => weights.get(word);
     const score = exact.reduce((sum, word) => sum + (includes(title, word) ? (30 + Math.min(word.length, 12)) * weight(word) : 0), 0)
       + [...expanded].reduce((sum, word) => sum + (includes(title, word) ? 4 * weight(word) : 0), 0);
     const primaryScore = primary && includes(title, primary) ? 2 : primaryTerms.some(term => includes(title, term)) ? 1 : 0;
     const preferenceScore = preferred.filter(word => includes(title, word)).length;
-    return { track, index, score, primaryScore, preferenceScore, family: titleFamily(track.title) };
+    return { track, index, score, primaryScore, preferenceScore, family: options.dshLabels ? undefined : titleFamily(track.title) };
   }).sort((a, b) => b.primaryScore - a.primaryScore || b.preferenceScore - a.preferenceScore || b.score - a.score || a.index - b.index);
+}
+
+export function batchCandidates(tracks, keywords, limit = 40, options = {}) {
+  const scored = scoreMusicCandidates(tracks, keywords, options);
   // A small library can go directly to the model. Larger libraries keep title
   // diversity so numbered copies of one track cannot crowd out other moods.
   const selected = [], used = new Set(), groups = new Map();

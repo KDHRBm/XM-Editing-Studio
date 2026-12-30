@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 namespace XM.Native {
     internal static class VideoRepair {
         private const string PortraitFilter = "scale=w='ceil(max(1080,1920*dar)/2)*2':h='ceil(max(1920,1080/dar)/2)*2':flags=lanczos,crop=1080:1920,setsar=1,format=yuv420p";
+        private const string RepairCrf = "15";
         internal const string VideoFilter = "视频文件|*.mp4;*.mov;*.m4v";
 
         internal static string[] Inputs(string source, object files) {
@@ -70,13 +71,18 @@ namespace XM.Native {
             if (copy) return J.Obj("file", file, "size", size, "status", "skip", "detail", "已是标准画幅");
             if (File.Exists(output)) return J.Obj("file", file, "size", size, "status", "skip", "detail", "同名输出已存在", "output", output);
             string detail = crop ? "居中裁切 · 原画面尺寸" : "等比覆盖 · 居中裁切";
+            bool quarterTurn = Math.Abs(rotation % 180) == 90;
+            double frameWidth = quarterTurn ? height : width;
+            double frameHeight = quarterTurn ? width : height;
+            if (Math.Max(1080 / frameWidth, 1920 / frameHeight) >= 1.5)
+                detail += " · 源片分辨率较低，放大无法恢复细节";
             if (preview) return J.Obj("file", file, "size", size, "status", "preview", "detail", detail, "output", output);
             string filter = crop ? "crop=1080:1920:0:" + ((int)height - 1920) / 2 + ":exact=1,setsar=1,format=yuv420p" : PortraitFilter;
             Directory.CreateDirectory(Path.GetDirectoryName(output));
             string temp = Path.Combine(Path.GetDirectoryName(output), ".xm-repair-" + Guid.NewGuid().ToString("N") + ".mp4");
             try {
                 Run(ffmpeg, token, "-hide_banner", "-nostdin", "-loglevel", "error", "-n", "-i", file, "-map", "0:v:0", "-map", "0:a?",
-                    "-vf", filter, "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-c:a", "copy", "-movflags", "+faststart", temp);
+                    "-vf", filter, "-c:v", "libx264", "-preset", "medium", "-crf", RepairCrf, "-c:a", "copy", "-movflags", "+faststart", temp);
                 var fixedStream = Probe(ffprobe, temp, token);
                 if (J.Num(fixedStream, "width") != 1080 || J.Num(fixedStream, "height") != 1920 || J.Str(fixedStream, "sample_aspect_ratio") != "1:1")
                     throw new IOException("输出画幅校验失败。");

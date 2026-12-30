@@ -7,6 +7,7 @@ import { usePanelCollapsed } from './PanelState.jsx';
 import { CUSTOM_KEYWORDS_LIMIT, parseCustomKeywords, searchMusicTitles, sameLibraryRequest } from '../shared/library-search.mjs';
 import { excludeUsedMusic, shuffleMusicResults, MUSIC_USAGE_LIMIT } from '../shared/library-usage.mjs';
 import { musicUsage } from './MusicUsage.mjs';
+import { previousDshMusic, DSH_POOL_SIZE } from '../shared/music-recommendation-policy.mjs';
 import { analysisName, analysisReady } from '../shared/script-analyzers.mjs';
 import { requestScriptAnalysis } from './AnalysisRequest.mjs';
 import { requireMusicCatalog, watchMusicCatalog } from '../shared/music-catalog-state.mjs';
@@ -101,6 +102,7 @@ export function MusicLibrary({ catalogOnly = false, folderControl, input, projec
     if (search.error) { setAnalysisError(search.error); return; }
     if (!analysisReady(gemini)) { setAnalysisError('请选择可用的剧本分析模型；网页版需登录，API 连接需填写密钥。'); return; }
     setAnalysisError(''); setAnalysisNotice(''); publish({ busy: true, error: '', analyzer: analyzerName });
+    const priorResult = record?.script === input.script ? record.value : null;
     const request = { projectId, controller: new AbortController() };
     activeRequest = request;
     const captured = { script: input.script, title: input.title, hint: input.hint, customKeywords: keywordText, segmented: !!input.segmented, segmentCount: Number(input.segmentCount || 3), analyzer: analyzerName, libraryGeminiKey: gemini.key || input.libraryGeminiKey || '' };
@@ -109,7 +111,9 @@ export function MusicLibrary({ catalogOnly = false, folderControl, input, projec
       throwIfAborted(request.controller.signal);
       setCatalog(catalog);
       const currentTracks = musicTrackIndex(catalog.tracks);
-      const value = await requestScriptAnalysis('library-match', { ...captured, provider: gemini.provider, model: gemini.model, tracks: excludeUsedMusic(catalog.tracks, musicUsage.snapshot().history).map(({ id, title }) => ({ id, title })) }, request.controller.signal);
+      const value = await requestScriptAnalysis('library-match', { ...captured, provider: gemini.provider, model: gemini.model,
+        ...(gemini.provider?.webId === 'dsh' && priorResult ? { lastMusic: previousDshMusic(priorResult) } : {}),
+        tracks: excludeUsedMusic(catalog.tracks, musicUsage.snapshot().history).map(({ id, title, relativePath }) => ({ id, title, ...(gemini.provider?.webId === 'dsh' ? { relativePath } : {}) })) }, request.controller.signal);
       if (activeRequest !== request) return;
       if (value.segments) value.segments = value.segments.map(segment => ({ ...segment, matches: segment.matches.map(match => ({ ...match, title: currentTracks.get(match.id)?.title || match.id })) }));
       const record = { ...captured, revision: catalog.revision, value: { ...value, matches: (value.matches || []).map(m => ({ ...m, title: currentTracks.get(m.id)?.title || m.id })) } };
@@ -209,7 +213,7 @@ export function MusicLibrary({ catalogOnly = false, folderControl, input, projec
       {result.segments && <SegmentRecommendations segments={result.segments} tracks={catalog.tracks} current={current} lines={lines} onUse={useAndRemember} isSelected={isSelected} onError={setAnalysisError} onGenerate={onGenerate} segmentJob={segmentJob} onViewJob={onViewJob} onMarkUsed={track => markUsed(track, 'analysis')} usedIds={usage.history.map(track => track.id)} analyzer={generationAnalyzer} />}
       {matchPages.visible.map((item, index) => <article className="bos-library-match" key={item.id}><div className="bos-library-match-title"><span>{String((matchPages.page - 1) * 5 + index + 1).padStart(2, '0')}</span><div><h4>{item.track.title}</h4><small>{item.track.relativePath}</small></div><button type="button" aria-pressed={isSelected(item.track)} title={isSelected(item.track) ? '再次点击取消选用' : '选用这首本地音乐'} disabled={!isSelected(item.track) && (!item.available || !current)} onClick={() => useTrack(item)}>{isSelected(item.track) ? '已选用 · 点击取消' : !item.available ? '需连接音乐库' : !current ? '请重新匹配' : '选用此音乐'}</button></div><p>{item.reason}</p><div className="bos-library-keywords">{item.keywords.map((word, idx) => <span key={`${word}-${idx}`}>{word}</span>)}</div>{item.available && <audio controls preload="none" src={`/local-music/${item.id}`} aria-label={`试听 ${item.track.title}`} />}{item.available && <div className="bos-library-use-tools"><MusicDragButton libraryId={item.id} /><button type="button" aria-pressed={usage.history.some(track => track.id === item.id)} title="再次点击可取消使用标记" onClick={() => markUsed(item.track, 'analysis')}>{usage.history.some(track => track.id === item.id) ? '已标记使用' : '标记已使用'}</button></div>}</article>)}
       {available.length > 5 && <Pagination {...matchPages} label="推荐音乐页码" />}
-      <p className="bos-script-footnote">每个情节优先推荐 5–8 首，不足会补充评估并说明原因。推荐依据音乐标题语义，选用前可试听确认。音乐超过 80 首时，先用中英文关键词筛选最多 80 首候选交给 {analyzerName}；文件名越清晰，越容易匹配。</p>
+      <p className="bos-script-footnote">{gemini?.provider?.webId === 'dsh' ? `按剧情、曲名和目录标签检索全库，每段从最多 ${DSH_POOL_SIZE} 首中优选 10 首。重新分析会优先换歌。` : `每个情节优先推荐 5–8 首，不足会补充评估并说明原因。推荐依据音乐标题语义，选用前可试听确认。音乐超过 80 首时，先用中英文关键词筛选最多 80 首候选交给 ${analyzerName}；文件名越清晰，越容易匹配。`}</p>
     </div>}
     {analysisNotice && <p role="status" className="bos-script-message">{analysisNotice}</p>}
     </div>

@@ -1,4 +1,5 @@
 import { normalizeSubtitlePunctuation } from './period-text.mjs';
+import { subtitleReplacer } from './subtitle-replacements.mjs';
 
 const chineseMarker = /^(?:\[(?:ZH(?:[-_](?:CN|TW|HANS|HANT))?|CN|CHINESE|中文)\]|【(?:ZH|CN|CHINESE|中文)】)\s*/i;
 const metadata = /^(?:第.{1,12}[集幕场]|场景|场次|场口|地点|时间|人物|出场(?:人物)?|角色(?:表|介绍)|剧本(?:标题)?|标题|集数|内景|外景|日内|日外|夜内|夜外|动作(?:描写)?|心理(?:描写)?|说明|备注|字幕|屏幕|画面|特写|镜头|音效|背景音乐|转场|旁白说明|VO|V\.?O\.?|OS|O\.?S\.?|SFX|ACTION|SCENE|NOTE|INT\.|EXT\.)$/i;
@@ -56,7 +57,8 @@ function chineseRhythm(text) {
   return lines.filter(line => /[\p{L}\p{N}]/u.test(line));
 }
 
-export function extractChineseSubtitles(script, { preservePunctuation = false } = {}) {
+export function extractChineseSubtitles(script, replacements) {
+  const replaceWords = subtitleReplacer(replacements);
   const lines = [];
   for (const [index, raw] of script.split('\n').entries()) {
     let text = raw.trim().replace(/^[-*]\s+/, '');
@@ -71,7 +73,7 @@ export function extractChineseSubtitles(script, { preservePunctuation = false } 
     const content = text.slice(separator + 1).split(/[△▲]/, 1)[0];
     if (!marked && !/\p{Script=Han}/u.test(speaker + content)) continue;
     for (const dialogue of chineseRhythm(cleanDialogue(content))) {
-      const text = preservePunctuation ? dialogue : stripChineseSubtitlePunctuation(dialogue);
+      const text = stripChineseSubtitlePunctuation(replaceWords(dialogue));
       if (!text) continue;
       lines.push({ id: `line-${lines.length + 1}`, sourceLine: index + 1, language: 'zh', speaker: '', kind: 'dialogue', text });
     }

@@ -59,9 +59,7 @@ test('workspace, batch and TXT export keep the same titles and interrupted speec
   const lines = splitScript(script);
   const expected = ['Mr. Harris, wait...', 'You -', 'Sra. López, no-'];
   assert.deepEqual(texts(lines), expected);
-  for (const preserve of [true, false]) {
-    assert.deepEqual(texts(batchSubtitleLines({ script, settings: { subtitleLanguage: 'auto' } }, preserve)), expected);
-  }
+  assert.deepEqual(texts(batchSubtitleLines({ script, settings: { subtitleLanguage: 'auto' } })), expected);
   const exported = materialTexts({ script, lines, source: 'library', localTrack: { title: 'Fixture' }, analysis: { summary: '', keywords: [] } });
   assert.equal(exported['逐行台词.txt'], expected.join('\n'));
   assert.equal(exported['角色台词.txt'], expected.join('\n'));

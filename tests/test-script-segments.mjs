@@ -7,6 +7,8 @@ import { sameLibraryRequest } from '../app/shared/library-search.mjs';
 import { createScriptQueue } from '../app/shared/script-queue.mjs';
 import { splitScript } from '../app/shared/script-score.mjs';
 import { score } from './script-test-fixtures.mjs';
+import { analyzeWithWeb } from '../app/shared/web-script-analysis.mjs';
+import { musicPromptRewriteInput } from '../app/shared/music-prompt-rewrite.mjs';
 const input = { script: '△ 暗巷追逐\n[EN] JACK: Run!\n△ 雨后重逢\n[ES] MARÍA: ¡Volviste!', hint: '', segmented: true, segmentCount: 3, durationSeconds: 60 };
 const raw = { segments: [{ title: '追逐', startLine: 1, endLine: 2, summary: '暗巷追逐，紧张危险。', keywords: ['紧张', 'drums'], score: { ...score, title: '暗巷追逐', style: 'tense cinematic drums, no vocals' } }, { title: '重逢', startLine: 3, endLine: 4, summary: '雨后重逢，温暖释然。', keywords: ['温暖', 'piano'], score: { ...score, title: '雨后重逢', style: 'warm piano, no vocals' } }] };
 test('segmentation validates full contiguous story coverage and distinct music schemas', () => {
@@ -34,6 +36,28 @@ test('segmented planning repairs one invalid or truncated response without submi
   assert.equal(asks.length, 2);
   assert.match(asks[1].messages[1].content, /上次回答被模型截断/);
   await assert.rejects(() => planSegments(input, 'suno', async () => '{"segments":['), /自动纠正后仍无效.*未提交 Suno/);
+});
+test('company DSH receives the global style in whole, segmented and repaired plans', async () => {
+  const hint = '国产修仙短剧，国风动漫，古筝与竹笛，避免电子音色';
+  for (const segmented of [false, true]) {
+    const sent = [];
+    const reply = await analyzeWithWeb('score', { ...input, segmented, hint }, async messages => {
+      sent.push(messages);
+      if (segmented && sent.length === 1) return '{"segments":[';
+      return JSON.stringify(segmented ? raw : score);
+    }, { companyDsh: true });
+    assert.equal(sent.length, segmented ? 2 : 1);
+    for (const messages of sent) {
+      assert.equal(JSON.parse(messages[1].content).musicRequirements, hint);
+      assert.match(messages[0].content, /musicRequirements.*英文 style/);
+      assert.ok(!messages[0].content.includes(hint));
+    }
+    if (segmented) assert.deepEqual(reply.segments.map(item => item.score.style), raw.segments.map(item => item.score.style));
+    else assert.equal(reply.score.style, score.style);
+  }
+  const rewrite = musicPromptRewriteInput({ ...input, hint: '风'.repeat(600), segment: raw.segments[0] }, '鼓'.repeat(300));
+  assert.ok(rewrite.hint.startsWith('风'.repeat(600)));
+  assert.ok(rewrite.hint.includes('鼓'.repeat(300)));
 });
 test('each scene validates its own candidate IDs and missing sections are rejected', () => {
   const segments = parseSegments(JSON.stringify(raw), input, 'library').map((s, at) => ({ ...s, candidates: [{ id: `track${at}`, title: s.title }] }));

@@ -3,6 +3,7 @@ import { createApiService } from '../shared/api-service.mjs';
 import { createWebAnalysis } from '../electron/web-ai-analysis.mjs';
 import { createJianyingWebScan } from '../electron/jianying-web-scan.mjs';
 import { runNativeWebAI } from './web-ai-driver.mjs';
+import { createLocalCutPlanner } from './local-cut-plan.mjs';
 import { webAIScriptPrompt } from '../shared/web-ai-prompts.mjs';
 import { webAIProvider } from '../shared/web-ai.mjs';
 import { requestJianyingAI, buildJianyingAIRequest } from '../electron/jianying-ai.mjs';
@@ -76,8 +77,9 @@ const driver = {
 };
 const copy = text => invoke('clipboard-text', { text });
 const analysis = createWebAnalysis({ driver, copy, notify: task => emit('bos:web-analysis-task', task) });
+const planner = createLocalCutPlanner({ analysis, invoke, nativeFetch, scanning: () => !!scan.snapshot() });
 let revealedScanId = '';
-const scan = createJianyingWebScan({ driver, copy, isBusy: () => !!analysis.snapshot(), notify: task => {
+const scan = createJianyingWebScan({ driver, copy, isBusy: () => planner.active() || !!analysis.snapshot(), notify: task => {
   emit('bos:web-analysis-task', task);
   if (!task) { revealedScanId = ''; return; }
   if (task.id !== revealedScanId) {
@@ -170,8 +172,19 @@ window.blackObsidian = Object.freeze({
     if (action === 'configure' && analysis.snapshot()?.provider === 'dsh') return Promise.reject(new Error('请先结束公司 DSH 分析，再修改入口地址。'));
     return invoke('web-ai-action', { provider: 'dsh', action, url });
   },
+  jianyingMcp: request => invoke('jianying-mcp', request, 120000),
+  batchScore: (action, input) => invoke('batch-score', { action, input }, 12 * 60 * 60 * 1000),
+  onBatchScoreProgress: fn => on('bos:batch-score-progress', fn),
+  localCut: (action, input) => invoke('local-cut', { action, input }, 12 * 60 * 60 * 1000),
+  onLocalCutProgress: fn => on('bos:local-cut-progress', fn),
   copyWebAITask: (draft, purpose) => copy(webAIScriptPrompt(draft, purpose)),
-  analyzeWebScript: request => { if (scan.snapshot()) throw new Error('已有草稿扫描任务，请先完成或中断。'); return analysis.run(request); },
+  localCutPlan: planner.plan,
+  cancelLocalCutPlan: planner.cancel,
+  analyzeWebScript: request => {
+    if (scan.snapshot()) throw new Error('已有草稿扫描任务，请先完成或中断。');
+    if (planner.active()) throw new Error('请先完成或中断当前剪辑指令。');
+    return analysis.run(request);
+  },
   getWebAnalysisTask: async () => scan.snapshot() || analysis.snapshot(),
   webAnalysisAction: (id, action, value) => scan.snapshot()?.id === id ? action === 'cancel' ? jianyingAction('stop') : scan.action(id, action, value) : analysis.action(id, action, value),
   onWebAnalysisTask: fn => on('bos:web-analysis-task', fn),

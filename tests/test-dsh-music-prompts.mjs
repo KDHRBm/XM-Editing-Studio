@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { dshKeywordMessages, dshMatchMessages } from '../app/shared/dsh-music-prompts.mjs';
 import { validateLibraryInput, keywordMessages, matchMessages } from '../app/shared/library-match.mjs';
-import { validateBatchMusic, batchKeywordMessages } from '../app/shared/batch-music.mjs';
+import { validateBatchMusic, batchKeywordMessages, batchMatchMessages } from '../app/shared/batch-music.mjs';
 import { batchCandidates } from '../app/shared/batch-candidates.mjs';
 import { analyzeWithWeb, webTaskPrompt } from '../app/shared/web-script-analysis.mjs';
 import { createWebAnalysis } from '../app/electron/web-ai-analysis.mjs';
 import { score } from './script-test-fixtures.mjs';
 
 const cases = JSON.parse(await readFile(new URL('./fixtures/dsh-music-cases.json', import.meta.url), 'utf8'));
-const tracks = ['阴谋悬疑', '温暖亲情'].flatMap((mood, group) => [...'abcdef'].map((letter, at) => ({ id: `music-${group}-${at}`, title: `${mood}-${letter}`, relativePath: 'private-folder', absolutePath: 'E:/private/music.mp3' })));
+const tracks = ['阴谋悬疑', '温暖亲情'].flatMap((mood, group) => [...'abcdefghijkl'].map((letter, at) => ({ id: `music-${group}-${at}`, title: `${mood}-${letter}`, relativePath: 'private-folder', absolutePath: 'E:/private/music.mp3' })));
 const body = {
   episodes: [cases[0], cases[2]].map((sample, index) => ({ id: `ep-${index}`, episodeNumber: index + 1, title: `第${index + 1}集`, script: sample.script })),
   tracks, hint: '不要人声，按主线情绪选曲', customKeywords: '悬疑，亲情',
@@ -21,13 +21,13 @@ const sceneCandidates = (episode, segment) => ({
 });
 const analysis = index => ({ summary: cases[index === 0 ? 0 : 2].script, keywords: index === 0 ? ['阴谋', '悬疑'] : ['温暖', '亲情'] });
 const reason = unit => `${unit.summary.slice(0, 22)}；曲名的${unit.keywords[0]}与人物处境一致，适合承接本段情绪。`;
-const matches = (unit, group) => unit.candidates.filter(track => track.title.includes(group === 0 ? '阴谋' : '温暖')).slice(0, 5).map(track => ({ ref: track.ref, reason: reason(unit) }));
+const matches = (unit, group) => unit.candidates.filter(track => track.title.includes(group === 0 ? '阴谋' : '温暖')).slice(0, 10).map(track => ({ ref: track.ref, reason: reason(unit) }));
 const assertSkillStage = (messages, stage) => {
   assert.match(messages[0].content, /^默认调用已安装的 xm-script-music（剧情分析与配乐策划）Skill/);
   assert.match(messages[0].content, stage === 'analysis' ? /本轮是第一阶段：剧情分析与检索关键词/ : /本轮是第二阶段：候选音乐匹配与中文推荐理由/);
 };
 
-test('DSH keyword context preserves all eight scripts, preferences and a title-derived bounded vocabulary', () => {
+test('DSH keyword context preserves scripts, preferences and a bounded library vocabulary', () => {
   for (const sample of cases) {
     const input = validateLibraryInput({ ...sample, tracks, customKeywords: sample.customKeywords?.join('，') });
     const before = structuredClone(input);
@@ -44,6 +44,30 @@ test('DSH keyword context preserves all eight scripts, preferences and a title-d
     assert.match(messages[0].content, /首项必须是主导情绪/);
     assert.match(messages[0].content, /不能放进keywords参与检索/);
   }
+});
+
+test('DSH distinguishes tension levels for identical titles without exposing directory paths', () => {
+  const tracks = [
+    { id: 'mild', title: 'Unfamiliar Territory', relativePath: 'private\\紧张 氛围\\1级紧张 小紧张感 没有那么史诗恢弘\\track.mp3' },
+    { id: 'strong', title: 'Unfamiliar Territory', relativePath: 'private\\紧张 氛围\\2级紧张 强情绪 但是没那么史诗感\\track.wav' },
+    { id: 'victory', title: 'Fresh Start', relativePath: 'private\\胜利感_希望new\\track.mp3' },
+    { id: 'vampire', title: 'Spectral Echoes', relativePath: 'private\\吸血鬼\\track.mp3' },
+  ];
+  const input = validateBatchMusic({ ...body, tracks });
+  const keywordPrompt = dshKeywordMessages(input);
+  const { libraryVocabulary } = data(keywordPrompt);
+  assert(libraryVocabulary.emotions.includes('轻度紧张'));
+  assert(libraryVocabulary.emotions.includes('强紧张'));
+  assert(libraryVocabulary.emotions.includes('胜利'));
+  assert(libraryVocabulary.settings.includes('吸血鬼'));
+  assert(!libraryVocabulary.emotions.includes('史诗紧张'));
+  assert.match(keywordPrompt[0].content, /目标已达成可用胜利，仍待结果可用希望/);
+  const candidates = [{ id: input.episodes[0].id, summary: '调查刚开始。', keywords: ['轻度紧张'], candidates: tracks.map(({ id, title }) => ({ id, title })) }];
+  const matching = batchMatchMessages(input, candidates, { webModel: true, companyDsh: true });
+  const [mild, strong] = data(matching).episodes[0].candidates;
+  assert.deepEqual(mild, { ref: 'M1', title: tracks[0].title, tags: ['轻度紧张', '紧张'] });
+  assert.deepEqual(strong, { ref: 'M2', title: tracks[1].title, tags: ['强紧张', '紧张'] });
+  assert.doesNotMatch(JSON.stringify([...keywordPrompt, ...matching]), /private|track\.(?:mp3|wav)/);
 });
 
 test('DSH batch keyword prompts include preferences and preserve independent line numbering', () => {
@@ -96,7 +120,7 @@ test('DSH matches all batch episodes using original stories and refs in two requ
   assert.equal(requests.length, 2);
   assert.deepEqual(result.episodes.map(episode => episode.id), body.episodes.map(episode => episode.id));
   for (const [index, episode] of result.episodes.entries()) {
-    assert.equal(episode.value.matches.length, 5);
+    assert.equal(episode.value.matches.length, 10);
     assert(episode.value.matches.every(match => match.id.startsWith(`music-${index}-`) && /人物处境/.test(match.reason)));
   }
 });
@@ -116,7 +140,7 @@ test('DSH batch correction keeps its prompt, current candidates and story, then 
     return JSON.stringify({ episodes: [{ id: 'ep-0', matches: matches(context.episodes[0], 0) }] });
   }, { companyDsh: true });
   assert.equal(requests.length, 3);
-  assert.equal(result.episodes[0].value.matches.length, 5);
+  assert.equal(result.episodes[0].value.matches.length, 10);
   assert(result.episodes[0].value.matches.every(track => track.id.startsWith('music-0-')));
 });
 
@@ -141,12 +165,12 @@ test('DSH single and batch segmentation preserve scene boundaries and do not mix
         assert(unit.segments.every(segment => segment.candidateRefs.length === tracks.length && !segment.candidates));
         assert.deepEqual(new Set(unit.segments[0].candidateRefs), new Set(unit.segments[1].candidateRefs));
       }
-      const answer = unit.segments.map((segment, index) => ({ id: segment.id, matches: batch ? matches(sceneCandidates(unit, segment), index) : segment.musicTitles.filter(track => track.id.startsWith(`music-${index}-`)).slice(0, 5).map(track => ({ id: track.id, reason: reason(segment) })) }));
+      const answer = unit.segments.map((segment, index) => ({ id: segment.id, matches: batch ? matches(sceneCandidates(unit, segment), index) : segment.musicTitles.filter(track => track.id.startsWith(`music-${index}-`)).slice(0, 10).map(track => ({ id: track.id, reason: reason(segment) })) }));
       return JSON.stringify(batch ? { episodes: [{ id: 'episode-a', segments: answer }] } : { segments: answer });
     }, { companyDsh: true });
     assert.equal(calls, 2);
     const values = batch ? result.episodes[0].value.segments : result.segments;
-    assert.deepEqual(values.map(segment => segment.matches.length), [5, 5]);
+    assert.deepEqual(values.map(segment => segment.matches.length), [10, 10]);
   }
 });
 
@@ -171,7 +195,8 @@ test('DSH single repair preserves quality rules, exact IDs and current analysis 
     if (calls === 1) return JSON.stringify(analysis(0));
     if (calls === 2) return '{broken';
     const context = data(messages);
-    assert.match(messages[0].content, /只依据标题语义，未试听/);
+    assert.match(messages[0].content, /曲名或目录标签支持的情绪/);
+    assert.match(messages[0].content, /未试听，不编造BPM/);
     assert.deepEqual(context.analysis, analysis(0));
     assert.deepEqual(context.musicTitles, [{ id: tracks[0].id, title: tracks[0].title }]);
     assert.equal(context.previousResult, '{broken');
@@ -200,14 +225,14 @@ test('DSH single and batch supplements keep the skill in stage two and only requ
       }
       const answer = unit.segments.map(segment => {
         const group = segment.startLine - 1;
-        const choices = batch ? matches(sceneCandidates(unit, segment), group) : segment.musicTitles.filter(track => track.id.startsWith(`music-${group}-`)).slice(0, 5).map(track => ({ id: track.id, reason: reason(segment) }));
+        const choices = batch ? matches(sceneCandidates(unit, segment), group) : segment.musicTitles.filter(track => track.id.startsWith(`music-${group}-`)).slice(0, 10).map(track => ({ id: track.id, reason: reason(segment) }));
         return { id: segment.id, matches: calls === 2 && group === 1 ? choices.slice(0, 1) : choices, noMatchReason: '' };
       });
       return JSON.stringify(batch ? { episodes: [{ id: 'ep-a', segments: answer }] } : { segments: answer });
     }, { companyDsh: true });
     assert.equal(calls, 3, 'skill invocation must not add a separate conversation round');
     const values = batch ? result.episodes[0].value.segments : result.segments;
-    assert.deepEqual(values.map(segment => segment.matches.length), [5, 5]);
+    assert.deepEqual(values.map(segment => segment.matches.length), [10, 10]);
   }
 });
 
@@ -251,7 +276,7 @@ test('holdout unknown titles are not relabeled as invented audio features and pr
   assert(Object.values(data(dshKeywordMessages(input)).libraryVocabulary).every(words => words.length === 0));
   const messages = dshMatchMessages(input, { analysis: { summary: sample.script, keywords: sample.keywords }, musicTitles: input.tracks });
   assert.deepEqual(data(messages).musicTitles, input.tracks);
-  assert.match(messages[0].content, /曲名语义不足以支持推荐时不要猜测/);
+  assert.match(messages[0].content, /含糊意象或纯编号不能证明阴谋或其他具体剧情/);
   assert.match(messages[0].content, /外语剧本也用中文解释/);
   assert.match(messages[0].content, /不编造BPM、速度、音色、旋律/);
 });

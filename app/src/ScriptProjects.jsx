@@ -1,4 +1,4 @@
-import { PROJECT_LIMIT, newProject, rememberProject, scriptName, clearCurrentProject, independentAnalysisModels } from '../shared/script-projects.mjs';
+import { PROJECT_LIMIT, newProject, rememberProject, sameScriptDraft, scriptName, clearCurrentProject, independentAnalysisModels } from '../shared/script-projects.mjs';
 import { sameLibraryRequest } from '../shared/library-search.mjs';
 const KEY = 'xiaoma.script-projects.v1';
 const listeners = new Set();
@@ -27,7 +27,11 @@ export function useScriptProjects() {
     clearHistory() { publish({ ...state, history: [], historyRevision: (state.historyRevision || 0) + 1 }); },
     change(values) { const p = current(); const draft = { ...p.draft, ...values }; draft.title = scriptName(draft.script); publish({ ...state, projects: state.projects.map(item => item.id === p.id ? { ...item, draft } : item) }); },
     select(id) { publish({ ...state, history: saveCurrent(), activeId: id }); },
-    add() { if (state.projects.length >= PROJECT_LIMIT) throw new Error('最多同时编辑 5 份剧本。可关闭一个标签，原文和推荐会保存到最近 5 份历史中。'); const p = newProject({ ...current().draft, script: '', customKeywords: '' }); publish({ ...state, history: saveCurrent(), projects: [...state.projects, p], activeId: p.id }); },
+    add() {
+      if (state.projects.length >= PROJECT_LIMIT) throw new Error('最多同时编辑 5 份剧本。可关闭一个标签，原文和推荐会保存到最近 5 份历史中。');
+      const p = newProject({ ...current().draft, script: '', customKeywords: '', sunoStyle: '' });
+      publish({ ...state, history: saveCurrent(), projects: [...state.projects, p], activeId: p.id });
+    },
     close(id) { const p = state.projects.find(item => item.id === id); let projects = state.projects.filter(item => item.id !== id); if (!projects.length) projects = [newProject()]; publish({ ...state, history: rememberProject(state.history, p), projects, activeId: state.activeId === id ? projects[0].id : state.activeId }); },
     remember(projectId, record) {
       const project = state.projects.find(p => p.id === projectId);
@@ -39,7 +43,7 @@ export function useScriptProjects() {
     },
     restore(id) {
       const item = state.history.find(p => p.id === id); if (!item) return;
-      const existing = state.projects.find(p => sameLibraryRequest(p.draft, item.draft));
+      const existing = state.projects.find(p => sameScriptDraft(p.draft, item.draft));
       if (existing) { publish({ ...state, activeId: existing.id, projects: state.projects.map(p => p.id === existing.id ? { ...p, recommendation: item.recommendation } : p) }); return; }
       if (state.projects.length >= PROJECT_LIMIT) throw new Error('当前已打开 5 份剧本，请先关闭一个标签，再打开历史剧本。');
       const p = { ...newProject(item.draft), recommendation: item.recommendation }; publish({ ...state, history: saveCurrent(), activeId: p.id, projects: [...state.projects, p] });

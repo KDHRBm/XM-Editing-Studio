@@ -680,6 +680,53 @@ internal static class JianYingNativeTests
             Reject(()=>Call("ScanLocalDrafts",Png(scene),captured,96,gen),"square with no title cannot authorize a draft click");
         }
     }
+    private static void SubtitleReplacementChecks(string root) {
+        var json = new JavaScriptSerializer();
+        const string source = "去S吧 SRT SOS s";
+        var style = Args("range", new[] { 0, source.Length }, "font", "fixture");
+        var subtitle = Args("id", "a", "type", "subtitle",
+            "content", json.Serialize(Args("text", source, "styles", new[] { style })),
+            "base_content", Args("text", source), "recognize_text", source,
+            "words", Args("text", new[] { "去", "S", "吧", "SRT", "SOS", "s" }, "start_time", new[] { 0, 1, 2, 3, 4, 5 }));
+        var label = Args("id", "b", "type", "text", "content", "标题 S");
+        var segment = Args("material_id", "a", "visible", false, "target_timerange", Args("start", 1200, "duration", 5100));
+        var track = Args("type", "text", "segments", new[] { segment, Args("material_id", "b") });
+        var draft = Args("tracks", new[] { track }, "materials", Args("texts", new[] { subtitle, label }));
+        string folder = Path.Combine(root, "replace-fixture");
+        string project = Path.Combine(folder, "episode");
+        string unreadable = Path.Combine(folder, "unreadable");
+        Directory.CreateDirectory(project);
+        Directory.CreateDirectory(unreadable);
+        string file = Path.Combine(project, "draft_content.json");
+        string malformed = Path.Combine(unreadable, "draft_content.json");
+        string original = json.Serialize(draft);
+        File.WriteAllText(file, original);
+        File.WriteAllText(malformed, "invalid fixture");
+        engine.Dispatch("paths", Args("draftDir", folder));
+        Reject(() => engine.Dispatch("replace_subtitle_text", Args("find", "", "replacement", "亖")), "empty subtitle find rejected");
+        engine.Dispatch("replace_subtitle_text", Args("find", "S", "replacement", "亖"));
+        Wait(() => !(bool)engine.Snapshot()["busy"]);
+        var modal = (IDictionary)engine.Snapshot()["modal"];
+        string preview = (string)modal["message"];
+        Check(preview.Contains("去亖吧 SRT SOS s") && preview.Contains("跳过 1 个草稿") && preview.Contains("1 条字幕记录"),
+            "preview protects English and reports refused draft");
+        Check(File.ReadAllText(file) == original && !Directory.GetFiles(project, "*.bak").Any(), "preview leaves draft bytes untouched");
+        engine.Dispatch("modal", Args("id", modal["id"], "confirmed", false));
+        Check(File.ReadAllText(file) == original && engine.Snapshot()["modal"] == null, "cancel discards preview");
+
+        var ruleType = typeof(JianYingEngine).GetNestedType("SubtitleReplacement", BindingFlags.NonPublic);
+        object rule = Activator.CreateInstance(ruleType, BindingFlags.Instance | BindingFlags.NonPublic, null,
+            new object[] { "S", "离开", true }, null);
+        Check((int)Call("ReplaceSubtitleText", draft, rule, new List<string>()) == 1, "only referenced subtitle material changed");
+        var after = (IDictionary)json.DeserializeObject((string)subtitle["content"]);
+        var range = (IList)((IDictionary)((IList)after["styles"])[0])["range"];
+        Check((string)after["text"] == "去离开吧 SRT SOS s" && (int)range[1] == source.Length + 1, "custom replacements update style offsets");
+        var words = (IDictionary)subtitle["words"];
+        Check((string)((IList)words["text"])[1] == "离开" && (int)((IList)words["start_time"])[1] == 1 &&
+            (string)label["content"] == "标题 S" && !(bool)segment["visible"] && (int)((IDictionary)segment["target_timerange"])["duration"] == 5100,
+            "word timing, track timing, visibility and title preserved");
+    }
+
     public static int Main(string[] args) {
         if (args.Length == 3 && args[0] == "--draft-io") { Console.InputEncoding = new System.Text.UTF8Encoding(false); Console.OutputEncoding = new System.Text.UTF8Encoding(false); return JianYingDraftIO.Worker(args[1], args[2]); }
         if (args.Length == 4 && args[0] == "--draft-io-native") { Console.InputEncoding = new System.Text.UTF8Encoding(false); Console.OutputEncoding = new System.Text.UTF8Encoding(false); return JianYingDraftIO.NativeWorker(args[1], args[2], args[3]); }
@@ -696,6 +743,7 @@ internal static class JianYingNativeTests
             ExportRetryChecks();
             CoordinateModeChecks(root);
             DualExportChecks(root);
+            SubtitleReplacementChecks(root);
             string rememberedDrafts = Path.Combine(root, "草稿目录"), rememberedSrt = Path.Combine(root, "字幕目录");
             Directory.CreateDirectory(rememberedDrafts); Directory.CreateDirectory(rememberedSrt);
             engine.Dispatch("paths", Args("draftDir", "\"" + rememberedDrafts + "\"", "subtitleOutput", "  " + rememberedSrt + "  "));
@@ -779,6 +827,7 @@ internal static class JianYingNativeTests
             Check((bool)Call("ShouldMaximizeEditor", "export", new[] {-8,-8,2576,1408,96}, new[] {640,360,1469,768,96}, workArea), "restored editor is maximized before using recorded export coordinate");
             Check(!(bool)Call("ShouldMaximizeEditor", "export", new[] {-8,-8,2576,1408,96}, new[] {960,336,640,720,96}, workArea), "export modal is never maximized as an editor");
             Check((bool)Call("ShouldUseMainEditor", "export", new[] {2213,1271,334,108,96}, new[] {640,360,1469,768,96}, false), "tiny Jianying foreground popup yields to the visible editor");
+            Check((bool)Call("ShouldUseMainEditor", "draft_close", new[] {2213,1271,334,108,96}, new[] {0,0,2560,1400,96}, false), "closing a finished draft resolves the editor beneath a small completion popup");
             Check((bool)Call("ShouldUseMainEditor", "export", new[] {0,0,2560,1400,96}, new[] {640,360,1469,768,96}, true), "draft home in foreground yields to the opened editor");
             Check(!(bool)Call("ShouldUseMainEditor", "confirm", new[] {960,336,640,720,96}, new[] {0,0,2560,1400,96}, false), "export confirmation modal is not replaced by the editor");
             Check(!(bool)Call("ShouldUseMainEditor", "export", new[] {2213,1271,334,108,96}, new[] {2213,1271,334,108,96}, false), "tiny popup alone cannot authorize an export click");
@@ -807,6 +856,24 @@ internal static class JianYingNativeTests
                 Check(Call("MatchDraftCloseButton",hover,scene) == null, "minimize icon cannot match the close icon");
                 sg.Clear(Color.White);
                 Check(Call("MatchDraftCloseButton",hover,scene) == null, "flat bright scene cannot match close icon");
+            }
+            using (var hover = new Bitmap(35,25)) using (var scene = new Bitmap(46,42))
+            using (var hg = Graphics.FromImage(hover)) using (var sg = Graphics.FromImage(scene)) {
+                hg.Clear(Color.FromArgb(190,32,32)); sg.Clear(Color.FromArgb(21,21,21));
+                for (int row = 0; row < 10; row++) {
+                    int diagonal = Math.Min(row, 9 - row);
+                    hover.SetPixel(13 + diagonal, 8 + row, Color.White);
+                    hover.SetPixel(22 - diagonal, 8 + row, Color.White);
+                    scene.SetPixel(24 + diagonal, 13 + row, Color.White);
+                    scene.SetPixel(33 - diagonal, 13 + row, Color.White);
+                    if (diagonal < 4) {
+                        hover.SetPixel(14 + diagonal, 8 + row, Color.Silver);
+                        hover.SetPixel(21 - diagonal, 8 + row, Color.Silver);
+                    }
+                }
+                var located = (Point?)Call("MatchDraftCloseButton",hover,scene);
+                Check(located.HasValue && Math.Abs(located.Value.X - 29) <= 2 && Math.Abs(located.Value.Y - 17) <= 2,
+                    "screen-edge search resolves a thinner unhovered close icon");
             }
             var multiline = (List<Tuple<int, int, string>>)Call("ParseCards", "{\"drafts\":[" + Card(0).Replace("草稿0", "草稿\n0") + "]}", scope);
             Check(multiline[0].Item3 == "草稿 0", "Gemini literal newline normalized");

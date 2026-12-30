@@ -201,7 +201,7 @@ test('episode controls retry only this card in either mode, navigate across card
   assert.equal(record.tasks[0].result.segments,undefined);assert.deepEqual(record.tasks.slice(1),others);
   panel=dialog();findText(panel,'整理字幕 · 2 行').props.onClick();panel=dialog();
   let finishCopy, copies=0;
-  globalThis.blackObsidian.copySubtitleText = async text => { copies++; assert.equal(text,'Hello.\nRun.'); await new Promise(resolve=>{finishCopy=resolve;}); return {copiedLines:2,clipboardProtected:true,copyVerified:true}; };
+  globalThis.blackObsidian.copySubtitleText = async (text, options) => { copies++; assert.equal(text,'Hello.\nRun.'); assert.equal(options.protect,true); await new Promise(resolve=>{finishCopy=resolve;}); return {copiedLines:2,clipboardProtected:true,copyVerified:true}; };
   const button=findText(panel,'复制到剪映');const copying=button.props.onClick();await button.props.onClick();
   assert.equal(copies,1);panel=dialog();assert.equal(findText(panel,'正在复制…').props.disabled,true);
   finishCopy();await copying;panel=dialog();assert.match(textOf(panel),/已完整复制 2 行字幕/);
@@ -209,4 +209,32 @@ test('episode controls retry only this card in either mode, navigate across card
   await findText(panel,'复制到剪映').props.onClick();panel=dialog();
   assert.match(textOf(panel),/clipboard busy/);assert.doesNotMatch(textOf(panel),/已完整复制/);
   delete globalThis.blackObsidian.copySubtitleText;
+});
+
+test('Chinese episode preview and clipboard omit punctuation with protection enabled', async () => {
+  const script = '第34集\n小明：干什么的？！吓死我了，快走！';
+  const settings = { analyzerKey: 'webai:deepseek::DeepSeek', subtitleLanguage: 'zh' };
+  await ui.batchQueue.import([{ episodeNumber: 34, title: '第34集', script }], settings);
+  states = []; refs = []; previousEffects = [];
+  let tree = render();
+  findLabel(tree, '查看第34集字幕与音乐').props.onClick();
+  tree = render();
+  const modal = nodes(tree).find(node => node.type?.name === 'TaskDialog');
+  states = []; refs = []; previousEffects = []; cursor = 0; effects = [];
+  const panel = modal.type({ ...modal.props, preserve: true });
+  const expected = '干什么的\n吓S我了快走';
+  assert.equal(textOf(nodes(panel).find(node => node.type === 'pre')), expected);
+  assert.match(textOf(panel), /中文字幕已去除标点/);
+  let copied;
+  globalThis.blackObsidian.copySubtitleText = async (text, options) => {
+    copied = { text, options };
+    return { copiedLines: 2, clipboardProtected: false };
+  };
+  try {
+    await findText(panel, '复制到剪映').props.onClick();
+    assert.deepEqual(copied, { text: expected, options: { protect: false } });
+    assert.equal(modal.props.task.script, script);
+  } finally {
+    delete globalThis.blackObsidian.copySubtitleText;
+  }
 });

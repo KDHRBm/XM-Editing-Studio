@@ -8,6 +8,7 @@ export { WatermarkStudio } from './WatermarkStudio.jsx';
 export { UsageGuide } from './UsageGuide.jsx';
 
 export { JianyingStudio } from './JianyingStudio.jsx';
+export { JianyingMcpPage, JianyingMcpNavIcon } from './JianyingMcpPage.jsx';
 export { QuickRail, SidebarResizer } from './QuickRail.jsx';
 export { TitleBar } from './TitleBar.jsx';
 export { WebAIStudio } from './WebAIStudio.jsx';

@@ -48,6 +48,13 @@ internal static class NativeMusicLibraryIntegration {
             Check(StudioHost.ShouldStopJianyingProcess("JianyingPro",Path.Combine(version,"JianyingPro.exe"),installs),"Jianying editor is included");
             Check(StudioHost.ShouldStopJianyingProcess("JianyingProTray",Path.Combine(version,"JianyingProTray.exe"),installs),"Jianying tray is included");
             Check(StudioHost.ShouldStopJianyingProcess("VEDetector",Path.Combine(version,"VEDetector.exe"),installs),"Jianying detector is included");
+            Check(StudioHost.ShouldStopJianyingProcess("vebun",Path.Combine(version,"vebun.exe"),installs),"Jianying runtime is included");
+            Check(StudioHost.ShouldStopJianyingProcess("parfait_crash_handler",Path.Combine(version,"parfait_crash_handler.exe"),installs),"Jianying crash handler is included");
+            Check(!StudioHost.ShouldStopJianyingProcess("vebun",Path.Combine(root,"Other","vebun.exe"),installs),"Unrelated runtime remains untouched");
+            foreach (string action in new[] { "extract", "fonts", "unhide", "restore_punctuation", "split_long_subtitles" })
+                Check(StudioHost.SubtitleActionNeedsClose(action),"Subtitle action closes Jianying: "+action);
+            foreach (string action in new[] { "status", "stop", "paths", "modal", "scan", "export", "rename" })
+                Check(!StudioHost.SubtitleActionNeedsClose(action),"Non-subtitle action leaves Jianying running: "+action);
             Check(!StudioHost.ShouldStopJianyingProcess("VEDetector",Path.Combine(root,"Other","VEDetector.exe"),installs),"Unrelated detector remains untouched");
             Check(!StudioHost.ShouldStopJianyingProcess("JianYingEngine",Path.Combine(version,"JianYingEngine.exe"),installs),"XM export engine remains untouched");
             string music=Path.Combine(root,"中文 音乐库"), nested=Path.Combine(music,"剧情"), profile=Path.Combine(root,"profile");

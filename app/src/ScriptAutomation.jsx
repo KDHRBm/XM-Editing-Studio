@@ -3,6 +3,7 @@ import { MusicPromptRewrite } from './MusicPromptRewrite.jsx';
 import { focusScriptMusic } from './MusicFocus.mjs';
 import { connectScriptQueue } from './ScriptQueueBridge.mjs';
 import { SCRIPT_LIMIT, splitScript, isScriptAnalysisModel, isSunoModel } from '../shared/script-score.mjs';
+import { SubtitleReplacementEditor, useSubtitleReplacements } from './SubtitleReplacements.jsx';
 import { QUEUE_KEY, createScriptQueue } from '../shared/script-queue.mjs';
 import { importScriptScore, syncScriptMusic, cancelLocalMusicHistory } from './MusicStudio.jsx';
 import { findLocalSelections, localSelectionScope } from '../shared/local-music-selection.mjs';
@@ -36,7 +37,7 @@ function getRuntime() {
       return withAbortScope({ timeoutMs: url.endsWith('generate') ? 195000 : 135000 }, async signal => {
         const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal });
         const result = await response.json();
-        if (!response.ok) throw new Error(result.error || `请求失败（HTTP ${response.status}）`);
+        if (!response.ok) throw Object.assign(new Error(result.error || `请求失败（HTTP ${response.status}）`), { code: result.code });
         return result;
       });
     },
@@ -95,7 +96,15 @@ function SubtitlePreview({ lines, visible }) {
   return <div className="bos-english-lines" aria-label="提取的字幕台词">{rows}</div>;
 }
 
+function historyTitle(draft) {
+  const style = draft.sunoStyle?.trim().replace(/\s+/g, ' ');
+  if (!style) return draft.title;
+  const chars = Array.from(style);
+  return `${draft.title} · ${chars.slice(0, 16).join('')}${chars.length > 16 ? '…' : ''}`;
+}
+
 export function ScriptAutomation({ providers, automation, onNavigate, active = true }) {
+  const replacementRules = useSubtitleReplacements();
   const { queue, running, notice } = automation;
   const jobs = i.useMemo(() => automation.jobs.filter(job => !job.archived), [automation.jobs]);
   const batches = i.useMemo(() => groupMusicJobs(jobs), [jobs]);
@@ -127,7 +136,7 @@ export function ScriptAutomation({ providers, automation, onNavigate, active = t
   const gemini = geminis.find(m => m.key === draft.geminiKey) || geminis[0];
   const analyzerName = analysisName(gemini);
   const suno = sunos.find(m => m.key === draft.sunoKey) || sunos[0];
-  const extraction = i.useMemo(() => { try { return { lines: draft.script.trim() ? splitScript(draft.script, draft.subtitleLanguage || 'auto') : [], error: '' }; } catch (err) { return { lines: [], error: err.message }; } }, [draft.script, draft.subtitleLanguage]);
+  const extraction = i.useMemo(() => { try { return { lines: draft.script.trim() ? splitScript(draft.script, draft.subtitleLanguage || 'auto', replacementRules) : [], error: '' }; } catch (err) { return { lines: [], error: err.message }; } }, [draft.script, draft.subtitleLanguage, replacementRules]);
   const subtitleLines = extraction.lines;
   const subtitleText = i.useMemo(() => subtitleLines.map(line => line.text).join('\n'), [subtitleLines]);
   const change = values => { projects.change(values); setError(''); };
@@ -144,9 +153,9 @@ export function ScriptAutomation({ providers, automation, onNavigate, active = t
     if (!analysisReady(gemini) || !suno.provider.apiKey?.trim()) throw new Error('所选 API 连接缺少密钥，请先补充；网页版分析需先登录账号。');
     if (extraction.error) throw new Error(extraction.error);
     const lines = subtitleLines;
-    const id = queue.add({ ...draft, lines }, gemini, suno, directory);
-    setOpened(id); expandBatch(id, true); change({ script: '', title: '' });
-    setMessage(draft.segmented ? `剧本已加入分段配乐队列；${analyzerName} 策划后的多段音乐会归入同一张批次卡片。` : '剧本已加入队列；可继续粘贴下一份剧本。');
+    const id = queue.add({ ...draft, lines, hint: draft.sunoStyle?.trim() || '' }, gemini, suno, directory);
+    setOpened(id); expandBatch(id, true);
+    setMessage(draft.segmented ? `剧本已加入分段配乐队列；${analyzerName} 策划后的多段音乐会归入同一张批次卡片。` : '剧本已加入配乐队列。');
     if (start) queue.start();
   });
   const chooseDirectory = (local = false) => perform(async () => {
@@ -199,15 +208,16 @@ export function ScriptAutomation({ providers, automation, onNavigate, active = t
     {(error || queue.loadError || projects.storageError) && <div className="bos-script-alert" role="alert">{error || queue.loadError || projects.storageError}</div>}
     {(message || notice) && <p role="status" className="bos-script-message">{notice || message}</p>}
     <div className="bos-script-group" id="xm-workspace-script" role="tabpanel" aria-labelledby="xm-workspace-script-tab" hidden={viewMode !== 'script'}>
-    <header className="bos-script-heading"><div><span className="bos-script-eyebrow">SCRIPT TO SOUND</span><h2 id="bos-script-title">让剧本，自带配乐。</h2><p>提取字幕，用完整故事匹配本地音乐，也可通过 Suno 创作配乐。</p></div><div className="bos-panel-heading-actions"><span className="bos-script-badge">{running ? '配乐队列运行中' : '字幕台词 · 本地音乐'}</span><button type="button" className="bos-panel-toggle" onClick={clearCurrent} disabled={!draft.script && !draft.hint && !draft.customKeywords && !projects.project.recommendation && !jobs.length} title="清空当前内容和配乐任务列表，作品历史保留在音乐页；已提交音乐继续查询">清空当前内容</button><button type="button" className="bos-panel-toggle" aria-expanded={!collapsed} aria-controls="bos-script-body" onClick={toggleCollapsed}>{collapsed ? '展开剧本配乐' : '收起剧本配乐'} <span aria-hidden="true">{collapsed ? '⌄' : '⌃'}</span></button></div></header>
+    <header className="bos-script-heading"><div><span className="bos-script-eyebrow">SCRIPT TO SOUND</span><h2 id="bos-script-title">让剧本，自带配乐。</h2><p>提取字幕，用完整故事匹配本地音乐，也可通过 Suno 创作配乐。</p></div><div className="bos-panel-heading-actions"><span className="bos-script-badge">{running ? '配乐队列运行中' : '字幕台词 · 本地音乐'}</span><button type="button" className="bos-panel-toggle" onClick={clearCurrent} disabled={!draft.script && !draft.sunoStyle && !draft.customKeywords && !projects.project.recommendation && !jobs.length} title="清空当前内容和配乐任务列表，作品历史保留在音乐页；已提交音乐继续查询">清空当前内容</button><button type="button" className="bos-panel-toggle" aria-expanded={!collapsed} aria-controls="bos-script-body" onClick={toggleCollapsed}>{collapsed ? '展开剧本配乐' : '收起剧本配乐'} <span aria-hidden="true">{collapsed ? '⌄' : '⌃'}</span></button></div></header>
     <div id="bos-script-body" hidden={collapsed}>
-    <div className="bos-project-bar"><div className="bos-project-tabs" role="tablist" aria-label="选择剧本">{projects.projects.map((p, index) => <div className="bos-project-tab" key={p.id}><button type="button" role="tab" aria-selected={p.id === projects.project.id} title={p.draft.title} onClick={() => projects.select(p.id)}>剧本 {index + 1}{p.recommendation && <span aria-label="已有推荐"> ·</span>}</button><button type="button" className="bos-project-close" aria-label={`关闭剧本 ${index + 1}`} title="关闭并存入历史" onClick={() => projects.close(p.id)}>×</button></div>)}</div><div className="bos-project-tools"><button type="button" onClick={() => perform(projects.add)}>＋ 新建剧本</button><label><span className="bos-visually-hidden">历史剧本</span><select aria-label="历史剧本" value="" onChange={e => perform(() => projects.restore(e.target.value))}><option value="">历史剧本 · {projects.history.length} / 5</option>{projects.history.map(p => <option key={p.id} value={p.id}>{p.draft.title} · {p.recommendation ? '查看历史推荐' : '查看原文'}</option>)}</select></label><button type="button" disabled={!projects.history.length} title="清空历史剧本和历史推荐，保留当前打开的剧本及生成任务" onClick={() => perform(() => { projects.clearHistory(); setMessage("历史剧本及其推荐已清空。"); })}>清空历史</button></div></div>
+    <div className="bos-project-bar"><div className="bos-project-tabs" role="tablist" aria-label="选择剧本">{projects.projects.map((p, index) => <div className="bos-project-tab" key={p.id}><button type="button" role="tab" aria-selected={p.id === projects.project.id} title={p.draft.title} onClick={() => projects.select(p.id)}>剧本 {index + 1}{p.recommendation && <span aria-label="已有推荐"> ·</span>}</button><button type="button" className="bos-project-close" aria-label={`关闭剧本 ${index + 1}`} title="关闭并存入历史" onClick={() => projects.close(p.id)}>×</button></div>)}</div><div className="bos-project-tools"><button type="button" onClick={() => perform(projects.add)}>＋ 新建剧本</button><label><span className="bos-visually-hidden">历史剧本</span><select aria-label="历史剧本" value="" onChange={e => perform(() => projects.restore(e.target.value))}><option value="">历史剧本 · {projects.history.length} / 5</option>{projects.history.map(p => <option key={p.id} value={p.id} title={p.draft.sunoStyle || undefined}>{historyTitle(p.draft)} · {p.recommendation ? '查看历史推荐' : '查看原文'}</option>)}</select></label><button type="button" disabled={!projects.history.length} title="清空历史剧本和历史推荐，保留当前打开的剧本及生成任务" onClick={() => perform(() => { projects.clearHistory(); setMessage("历史剧本及其推荐已清空。"); })}>清空历史</button></div></div>
     <div className="bos-script-layout">
       <div className="bos-script-panel">
         <div className="bos-script-section-title"><h3>01 / 剧本与字幕</h3><span>粘贴后自动提取</span></div>
         <label><span>粘贴完整剧本 <small>{draft.script.length} / {SCRIPT_LIMIT.toLocaleString()}</small></span><textarea className="bos-script-input" rows={7} maxLength={SCRIPT_LIMIT} value={draft.script} onChange={e => change({ script: e.target.value })} placeholder={'3-1 日 外 银泉庄园大门\n守卫甲：你好，请问二位有请柬吗？\n[EN] GUARD A: Good day. May I see your invitation?\n△ 车窗缓缓降下。\n凯尔：我来见我的家人。\n[EN] KYLE: I came to see my family.'} /></label>
         <p className="bos-script-footnote">完整剧本用于所选模型的剧情分析；英文、西语支持“角色：台词”，无需添加标签，也兼容 [EN] / [ES]。自动模式优先提取外语台词。选择中文可直接提取“角色：台词”，也支持 [ZH] / [CN]。仅保留角色冒号后的台词，去除动作说明，按停顿分行；中文字幕不保留标点，英文和西语省略号统一为 ...。</p>
         <label><span>字幕语言</span><select aria-label="字幕语言" value={draft.subtitleLanguage || "auto"} onChange={event => change({ subtitleLanguage: event.target.value })}><option value="auto">自动识别英文 / 西语（保留原文顺序）</option><option value="en">仅英文</option><option value="es">仅西语</option><option value="zh">仅中文（角色：台词）</option></select></label>
+        <SubtitleReplacementEditor rules={replacementRules} />
         <div className="bos-script-lines">
           <div className="bos-script-section-title"><strong>字幕台词 · {subtitleLines.length} 行</strong><div className="bos-script-actions"><button type="button" disabled={!subtitleLines.length} onClick={copyLines}>复制全部</button><button type="button" disabled={!subtitleLines.length} onClick={exportLines}>导出台词 TXT</button><button type="button" className="bos-lines-toggle" aria-label={linesCollapsed ? '展开台词框' : '收起台词框'} title={linesCollapsed ? '展开台词框' : '收起台词框'} aria-expanded={!linesCollapsed} aria-controls="bos-english-body" onClick={toggleLinesCollapsed}>{linesCollapsed ? '⌄' : '⌃'}</button></div></div>
           <PeriodKeeper text={subtitleText} />
@@ -222,6 +232,12 @@ export function ScriptAutomation({ providers, automation, onNavigate, active = t
         <div className="bos-script-section-title"><h3>02 / Suno 生成配乐</h3><button type="button" onClick={() => onNavigate('providers')}>管理连接 ↗</button></div>
         {selectModel('剧本分析模型', geminis, gemini, 'geminiKey')}
         {webAnalyzer(gemini) && <div className="bos-web-analyzer-note"><p>{analyzerName} 使用内嵌官方网页分析，无需 API 配置。首次使用需登录账号，模型选项与额度以官网为准。</p><button type="button" onClick={() => openWebAnalyzer(gemini)}>打开 {analyzerName} 登录</button></div>}
+        <label>
+          <span>整体音乐风格 <small>{draft.sunoStyle?.length || 0} / 600</small></span>
+          <textarea aria-label="整体音乐风格" rows={4} maxLength={600}
+            value={draft.sunoStyle || ''} onChange={event => change({ sunoStyle: event.target.value })}
+            placeholder="选填，例如国产玄幻修仙短剧，国风动漫配乐，以古筝、竹笛和二胡为主，斗法时加强鼓点。" />
+        </label>
         <div className="bos-segment-settings"><label><span>配乐方式</span><select aria-label="配乐方式" value={draft.segmented ? 'segments' : 'whole'} onChange={event => change({ segmented: event.target.value === 'segments' })}><option value="whole">整篇剧本统一配乐</option><option value="segments">按情节分段配乐</option></select></label>{draft.segmented && <><label><span>最多情节段数</span><select aria-label="最多情节段数" value={draft.segmentCount || 3} onChange={event => change({ segmentCount: Number(event.target.value) })}>{[2,3,4,5,6].map(count => <option value={count} key={count}>{count} 段</option>)}</select></label><p className="bos-script-footnote">{analyzerName} 为各情节生成独立提示词；每段单独提交 Suno，最多产生 {draft.segmentCount || 3} 次音乐生成费用。目标时长按每段计算。</p></>}</div>
         {selectModel('Suno 音乐模型', sunos, suno, 'sunoKey')}
         <label><span>{draft.segmented ? '每段目标时长 / 秒' : '目标时长 / 秒'}</span><input type="number" min={15} max={480} value={draft.durationSeconds} onChange={e => change({ durationSeconds: e.target.value })} /><small>15–480 秒，实际长度由 Suno 决定。</small></label>

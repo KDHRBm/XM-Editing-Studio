@@ -1,10 +1,10 @@
 import { validateScoreRequest, scoreMessages, parseScoreResponse } from './script-score.mjs';
-import { validateLibraryInput, keywordMessages, parseKeywords, shortlistTracks, matchMessages, parseMatches, CANDIDATE_LIMIT } from './library-match.mjs';
+import { validateLibraryInput, keywordMessages, parseKeywords, shortlistTracks, matchMessages, parseMatches } from './library-match.mjs';
 import { segmentMessages, parseSegments, planSegments, segmentCandidates, segmentMatchMessages, parseSegmentMatches } from './script-segments.mjs';
 import { analyzeBatchMusic } from './batch-music.mjs';
-import { needsMusicReview, mergeMusicSelections, musicShortfall } from './music-recommendation-policy.mjs';
+import { DSH_MUSIC_TARGET, DSH_POOL_SIZE, MIN_MUSIC_RECOMMENDATIONS, needsMusicReview, mergeMusicSelections, musicShortfall } from './music-recommendation-policy.mjs';
 import { dshKeywordMessages, dshMatchMessages } from './dsh-music-prompts.mjs';
-import { batchCandidates } from './batch-candidates.mjs';
+import { createDshRanking, prioritizeDshChoices, dshTitle } from './dsh-candidates.mjs';
 
 async function matchWithRepair(messages, parse, ask, stage) {
   const answer = await ask(messages, stage);
@@ -38,37 +38,73 @@ export async function analyzeWithWeb(purpose, body, ask, options = {}) {
   }
   if (purpose !== 'library-match') throw new Error('未知剧本分析任务。');
   const input = validateLibraryInput(body);
-  const choose = keywords => batchCandidates(input.tracks, [...keywords, ...input.customKeywords], CANDIDATE_LIMIT, { emotionFirst: true, customKeywords: input.customKeywords });
+  const dsh = options.companyDsh;
+  const target = dsh ? DSH_MUSIC_TARGET : MIN_MUSIC_RECOMMENDATIONS;
+  const maximum = dsh ? target : 8;
+  const previous = new Map();
+  if (dsh && Array.isArray(body.lastMusic)) previous.set(1, body.lastMusic.slice(0, 60));
+  const rank = dsh && createDshRanking(input.tracks, input.customKeywords, previous);
+  const choose = keywords => rank(keywords).slice(0, DSH_POOL_SIZE);
   const segmentPrompt = segments => options.companyDsh
     ? dshMatchMessages(input, segments.map(({ candidates, ...segment }) => ({ ...segment, musicTitles: candidates })))
     : segmentMatchMessages(input, segments);
   if (input.segmented) {
     const plan = parseSegments(await ask(options.companyDsh ? dshKeywordMessages(input) : segmentMessages(input, 'library'), '按情节分析剧本'), input, 'library');
     const candidates = options.companyDsh ? plan.map(segment => ({ ...segment, candidates: choose(segment.keywords) })) : segmentCandidates(input, plan);
+    if (dsh) prioritizeDshChoices([{ episodeNumber: 1, segments: candidates }]);
     let segments = candidates.some(segment => segment.candidates.length)
-      ? await matchWithRepair(segmentPrompt(candidates), text => parseSegmentMatches(text, candidates), ask, '匹配各情节的本地音乐')
+      ? await matchWithRepair(segmentPrompt(candidates), text => parseSegmentMatches(text, candidates, { maximum, target }), ask, '匹配各情节的本地音乐')
       : candidates.map(({ candidates, ...segment }) => ({ ...segment, matches: [], evaluated: 0 }));
-    const missing = candidates.filter(unit => needsMusicReview(unit,segments.find(segment=>segment.id===unit.id)));
+    const used = new Set();
+    const names = dsh && new Map(input.tracks.map(track => [track.id, dshTitle(track.title)]));
+    const keepUnique = matches => matches.filter(match => {
+      const key = names.get(match.id);
+      if (used.has(key)) return false;
+      used.add(key);
+      return true;
+    });
+    if (dsh) segments = segments.map(segment => ({ ...segment, matches: keepUnique(segment.matches) }));
+    const missing = candidates.flatMap((unit, index) => {
+      const selection = segments[index];
+      if (!dsh) return needsMusicReview(unit, selection) ? [unit] : [];
+      const remaining = target - selection.matches.length;
+      const pool = unit.candidates.filter(track => !used.has(names.get(track.id)));
+      return remaining > 0 && pool.length ? [{ ...unit, candidates: pool, remaining }] : [];
+    });
     if (missing.length) {
+      if (dsh) prioritizeDshChoices([{ episodeNumber: 1, segments: missing }]);
       const messages = segmentPrompt(missing);
-      messages[0].content += ' 本次仅补充不足5首的情节，逐字使用候选ID，确实不足则用noMatchReason解释。';
-      const supplemented = await matchWithRepair(messages,text=>parseSegmentMatches(text,missing),ask,'补充每段音乐推荐');
-      segments = segments.map(segment=>{const reviewed=supplemented.find(item=>item.id===segment.id);if(!reviewed)return segment;const merged=mergeMusicSelections(segment,reviewed);return {...merged,noMatchReason:musicShortfall(merged,merged.evaluated)};});
+      messages[0].content += ` 本次仅补充不足${target}首的情节，逐字使用候选ID，确实不足则用noMatchReason解释。`;
+      const supplemented = await matchWithRepair(messages, text => parseSegmentMatches(text, missing, { maximum, target }), ask, '补充每段音乐推荐');
+      segments = segments.map(segment => {
+        const reviewed = supplemented.find(item => item.id === segment.id);
+        if (!reviewed) return segment;
+        if (dsh) reviewed.matches = keepUnique(reviewed.matches.slice(0, target - segment.matches.length));
+        const merged = mergeMusicSelections(segment, reviewed, maximum);
+        delete merged.remaining;
+        return { ...merged, evaluated: segment.evaluated, noMatchReason: musicShortfall(merged, segment.evaluated, target) };
+      });
     }
+    if (dsh) for (const segment of segments) segment.noMatchReason = musicShortfall(segment, segment.evaluated, target);
     return { segments, matches: [], analysis: { summary: `剧本已分为 ${segments.length} 个情节，各段音乐推荐见下方。`, keywords: [...new Set(segments.flatMap(s => s.keywords))].slice(0, 30) }, total: input.tracks.length, evaluated: candidates.reduce((n, s) => n + s.candidates.length, 0) };
   }
   const analysis = parseKeywords(await ask(options.companyDsh ? dshKeywordMessages(input) : keywordMessages(input), '提取剧本关键词'));
   const candidates = options.companyDsh ? choose(analysis.keywords) : shortlistTracks(input.tracks, analysis.keywords, input.customKeywords);
-  const matching = () => options.companyDsh ? dshMatchMessages(input, { analysis, musicTitles: candidates }) : matchMessages(input, analysis, candidates);
-  const parse = text => { const matches = parseMatches(text,candidates);const value=JSON.parse(text.trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,''));return {matches,noMatchReason:typeof value.noMatchReason==='string'?value.noMatchReason.slice(0,300):''}; };
+  const matching = (pool = candidates, remaining) => dsh ? dshMatchMessages(input, { analysis, musicTitles: pool, remaining }) : matchMessages(input, analysis, candidates);
+  const parse = (text, pool = candidates) => {
+    const matches = parseMatches(text, pool, maximum);
+    const value = JSON.parse(text.trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,''));
+    return { matches, noMatchReason: typeof value.noMatchReason === 'string' ? value.noMatchReason.slice(0,300) : '' };
+  };
   let selection = candidates.length ? await matchWithRepair(matching(), parse, ask, '匹配本地音乐标题') : {matches:[]};
-  if (needsMusicReview({candidates},selection)) {
-    const messages=matching();
-    messages[0].content += ' 本次补充不足5首的推荐，确实不足则用noMatchReason解释。';
-    const reviewed=await matchWithRepair(messages,parse,ask,'补充音乐推荐');
-    selection=mergeMusicSelections(selection,reviewed);
+  if (needsMusicReview({ candidates }, selection, target)) {
+    const pool = dsh ? candidates.filter(track => !selection.matches.some(match => match.id === track.id)) : candidates;
+    const messages = matching(pool, target - selection.matches.length);
+    messages[0].content += ` 本次补充不足${target}首的推荐，确实不足则用noMatchReason解释。`;
+    const reviewed = await matchWithRepair(messages, text => parse(text, pool), ask, '补充音乐推荐');
+    selection = mergeMusicSelections(selection, reviewed, maximum);
   }
-  return { analysis, matches:selection.matches, noMatchReason:musicShortfall(selection,candidates.length), customKeywords: input.customKeywords, total: input.tracks.length, evaluated: candidates.length };
+  return { analysis, matches:selection.matches, noMatchReason:musicShortfall(selection,candidates.length,target), customKeywords: input.customKeywords, total: input.tracks.length, evaluated: candidates.length };
 }
 
 export function webTaskPrompt(messages, token) {

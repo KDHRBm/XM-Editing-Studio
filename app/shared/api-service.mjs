@@ -173,7 +173,7 @@ async function requestSunoModelTest(provider, model) {
     throw Object.assign(new Error(message), { status: 502 });
   }
 
-  if (response.status === 401 || response.status === 403) {
+  if ([401, 403, 428].includes(response.status)) {
     await readUpstreamResponse(response, provider.apiKey, "Suno 模型权限测试失败");
   }
   if (response.ok) {
@@ -181,7 +181,7 @@ async function requestSunoModelTest(provider, model) {
     const entries = Array.isArray(payload?.data) ? payload.data : Array.isArray(payload?.models) ? payload.models : [];
     const modelIds = entries.map((entry) => typeof entry === "string" ? entry : entry?.id || entry?.name).filter(Boolean).map(String);
     if (modelIds.some((id) => id.toLowerCase() === model.toLowerCase())) {
-      return { ok: true, model, latencyMs: Date.now() - startedAt, message: `模型列表已确认 ${model}（未提交音乐任务）` };
+      return { ok: true, model, latencyMs: Date.now() - startedAt, message: `目录已列出 ${model}，未验证生成权限，未提交音乐任务。` };
     }
   }
 
@@ -204,12 +204,13 @@ async function requestSunoModelTest(provider, model) {
   if (response.status === 401 || response.status === 403) {
     await readUpstreamResponse(response, provider.apiKey, "Suno 模型权限测试失败");
   }
-  if (response.ok || response.status === 400 || response.status === 422) {
+  if (response.ok) {
+    await readUpstreamResponse(response, provider.apiKey, "Suno 查询接口测试失败");
     return {
       ok: true,
       model,
       latencyMs: Date.now() - startedAt,
-      message: `Suno 异步接口可达；本次未生成歌曲。请确认 Comfly 已为密钥开通 ${model}`,
+      message: `Suno 查询接口可达，目录未列出 ${model}，未验证生成权限。`,
     };
   }
   await readUpstreamResponse(response, provider.apiKey, "Suno 异步接口测试失败");
@@ -518,6 +519,8 @@ async function requestMusic(provider, model, options) {
 async function requestSunoMusic(provider, model, options) {
   const url = sunoEndpointUrl(provider.baseUrl, "submit/music");
   const body = buildSunoBody(model, options);
+  // Apilio's V6 version ID for both modes: https://gpt-best.apifox.cn/doc-5633215
+  if (url.hostname === 'api.apilio.ai' && model === 'suno_music') body.mv = 'chirp-hawk';
   let response;
   try {
     response = await fetchResponse(url, {
@@ -528,11 +531,19 @@ async function requestSunoMusic(provider, model, options) {
     });
   } catch (error) {
     const message = error?.name === "TimeoutError" || error?.name === "AbortError"
-      ? "Comfly 未及时确认 Suno 任务。请求可能已经提交，请先查看 Comfly 任务记录，避免重复生成。"
+      ? "中转站未及时确认 Suno 任务。请求可能已经提交，请先查看服务商任务记录，避免重复生成。"
       : `无法连接 Suno 音乐任务接口：${error?.message || "网络错误"}`;
     throw Object.assign(new Error(message), { status: 502 });
   }
-  const { payload } = await readUpstreamResponse(response, provider.apiKey, "Suno 音乐任务提交失败");
+  const { payload } = await readUpstreamResponse(response, provider.apiKey, "Suno 音乐任务提交失败").catch(error => {
+    // A timeout or a bare 428 cannot establish that the service rejected the job.
+    if (error.upstreamStatus === 428 && /模型\s*[^。\n]{0,80}已禁用|model\b.{0,80}\bdisabled\b/i.test(error.message)
+        && !getSunoSongs(error.payload).length) {
+      error.code = 'SUNO_MODEL_DISABLED';
+      error.message = `${url.hostname} 拒绝了 ${redactProviderKey(model, provider.apiKey)} 的生成请求。请联系服务商确认 Suno 通道和账号权限。${error.message}`;
+    }
+    throw error;
+  });
   return { payload, tracks: getSunoSongs(payload) };
 }
 
@@ -712,7 +723,12 @@ throwIfAborted(signal);
 
   if (url === "/api/music/generate") {
     const options = normalizeMusicOptions(body);
-    const result = await requestMusic(body.provider, body.model, options);
+    let result;
+    try { result = await requestMusic(body.provider, body.model, options); }
+    catch (error) {
+      if (error.code === 'SUNO_MODEL_DISABLED') return reply(502, { error: error.message, code: error.code });
+      throw error;
+    }
     if (!result.tracks.length) {
       const responseText = [
         result.payload?.choices?.[0]?.message?.content,

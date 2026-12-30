@@ -70,6 +70,25 @@ function DirectoryField({ label, value, disabled, onSave, onBrowse, placeholder 
   return <label><span>{label}</span><div className="bos-jy-path"><input aria-label={label} value={draft} disabled={disabled} placeholder={placeholder} onChange={event => { dirty.current = true; setDraft(event.target.value); }} onPaste={paste} onBlur={() => void save()} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); void save(); } }} /><button type="button" disabled={disabled} onClick={onBrowse}>选择</button></div></label>;
 }
 
+function SubtitleReplacement({ locked, root, run }) {
+  const [rule, setRule] = i.useState({ find: 'S', replacement: '亖', protectEnglish: true });
+  const change = patch => setRule(current => ({ ...current, ...patch }));
+  const valid = rule.find.trim() && rule.replacement && rule.find !== rule.replacement;
+  return <section className="bos-jy-export-options">
+    <h4>批量替换草稿字幕</h4>
+    <div className="bos-jy-toolbar">
+      <label><span>查找</span><input aria-label="字幕查找词" maxLength={100} value={rule.find} disabled={locked} onChange={event => change({ find: event.target.value })} /></label>
+      <label><span>替换为</span><input aria-label="字幕替换词" maxLength={100} value={rule.replacement} disabled={locked} onChange={event => change({ replacement: event.target.value })} /></label>
+      <label title="保留 SRT、SOS 等英文词中的 S"><input type="checkbox" checked={rule.protectEnglish} disabled={locked} onChange={event => change({ protectEnglish: event.target.checked })} /><span>保护英文单词</span></label>
+    </div>
+    <div className="bos-jy-toolbar">
+      <button type="button" disabled={locked} onClick={() => setRule({ find: 'S', replacement: '亖', protectEnglish: true })}>使用 S → 亖 预设</button>
+      <button type="button" className="bos-script-primary" disabled={locked || !root || !valid} onClick={() => run('replace_subtitle_text', rule)}>预览字幕替换</button>
+    </div>
+    <small>区分大小写。范围为上方所选草稿目录。预览可在剪映运行时查看，确认前请保存草稿并完全退出剪映。</small>
+  </section>;
+}
+
 export function JianyingStudio({ active, providers, onNavigate }) {
   const floating = new URLSearchParams(globalThis.location?.search || '').get('floating') === 'jianying';
   const [floatingOpen, setFloatingOpen] = i.useState(false);
@@ -200,12 +219,14 @@ export function JianyingStudio({ active, providers, onNavigate }) {
         <ExportVerification dualMode={state.mode === 'dual_subtitle' || state.mode === 'dual_wait_close'} />
       </ToolPanel>
       <ToolPanel id="subtitles" number="02" title="字幕工程" detail="提取字幕、统一字体或恢复字幕轨道显示。" hiddenStage={stage !== 'subtitles'}>
+        <small>操作前请保存草稿。提取、统一字体、恢复显示、还原标点和拆分会自动关闭剪映。</small>
         <DirectoryField key={'draft:' + state.draftDir} label="剪映草稿根目录" value={state.draftDir || ''} disabled={locked} placeholder="粘贴草稿目录路径" onSave={value => savePath('draftDir', value)} onBrowse={() => choosePath('draftDir')} />
         <DirectoryField key={'output:' + state.subtitleOutput} label="字幕导出文件夹" value={state.subtitleOutput || ''} disabled={locked} placeholder="粘贴字幕导出路径" onSave={value => savePath('subtitleOutput', value)} onBrowse={() => choosePath('subtitleOutput')} />
         <div className="bos-jy-toolbar"><button type="button" disabled={locked || !state.draftDir} onClick={() => run('extract')}>提取字幕并隐藏轨道</button><button type="button" disabled={locked || !state.draftDir} onClick={() => run('fonts')}>统一 Noto Sans Bold 字体</button><button type="button" disabled={locked || !state.draftDir} onClick={() => run('unhide')}>恢复字幕显示</button></div>
-        <section className="bos-jy-export-options"><h4>还原标准标点</h4><p>生成字幕后，将保护用的 ․ / ‚ 还原为标准 . / ,，省略号还原为 ...，避免替代字符引起句点单独换行。</p><div className="bos-jy-toolbar"><button type="button" disabled={locked || !state.ready || !state.draftDir} onClick={() => run('restore_punctuation')}>检查并还原标准标点</button></div><small>先保存并完全退出剪映，再检查上方目录。显示待处理草稿后确认执行，自动备份，保留字体、字号、时间轴及轨道显示状态。完成后重新打开草稿检查排版。此工具也支持在上方选择单个草稿目录；不自动监控正在编辑的草稿。</small></section>
-        <section className="bos-jy-export-options"><h4>拆分长字幕</h4><p>估算达到四行的字幕，优先在中点附近的逗号后拆分，逗号留在前一条；没有合适逗号则在中点附近的空格拆。过长的部分继续拆分。</p><div className="bos-jy-toolbar"><label><span>英文每行字符（含空格）</span><input aria-label="英文每行字符" type="number" min="18" max="40" value={englishChars} disabled={locked} onChange={event => { setEnglishChars(event.target.value); localStorage.setItem('xm.jianying.subtitle.english-chars', event.target.value); }} /></label><label><span>中文每行字符</span><input aria-label="中文每行字符" type="number" min="8" max="25" value={chineseChars} disabled={locked} onChange={event => { setChineseChars(event.target.value); localStorage.setItem('xm.jianying.subtitle.chinese-chars', event.target.value); }} /></label><button type="button" disabled={locked || !state.ready || !state.draftDir || englishChars < 18 || englishChars > 40 || chineseChars < 8 || chineseChars > 25} onClick={() => run('split_long_subtitles', { englishChars: Number(englishChars), chineseChars: Number(chineseChars) })}>检查并拆分四行字幕</button></div><small>预览新增条数并确认后才修改草稿；自动备份并校验。按截图中的字号和字幕框调整每行字符数，剪映实际换行仍需在草稿中检查。操作前请保存并彻底退出剪映。</small></section>
-        <small>修改草稿前请完全退出剪映。11.6.5、11.7.5 草稿可通过本地字幕兼容组件提取，草稿版本保持不变；支持普通 JSON 和多时间线，写入前备份并校验。仅装有剪映 11.7.5 的电脑，请先把字幕兼容组件包安装到 XM剪辑台目录，无需回退剪映。字体操作需本机已安装 Noto Sans Bold。</small>
+        <SubtitleReplacement locked={locked || !state.ready} root={state.draftDir} run={run} />
+        <section className="bos-jy-export-options"><h4>还原标准标点</h4><p>生成字幕后，将保护用的 ․ / ‚ 还原为标准 . / ,，省略号还原为 ...，避免替代字符引起句点单独换行。</p><div className="bos-jy-toolbar"><button type="button" disabled={locked || !state.ready || !state.draftDir} onClick={() => run('restore_punctuation')}>检查并还原标准标点</button></div><small>显示待处理草稿后确认执行，自动备份，保留字体、字号、时间轴及轨道显示状态。完成后重新打开草稿检查排版。支持选择单个草稿目录。</small></section>
+        <section className="bos-jy-export-options"><h4>拆分长字幕</h4><p>估算达到四行的字幕，优先在中点附近的逗号后拆分，逗号留在前一条；没有合适逗号则在中点附近的空格拆。过长的部分继续拆分。</p><div className="bos-jy-toolbar"><label><span>英文每行字符（含空格）</span><input aria-label="英文每行字符" type="number" min="18" max="40" value={englishChars} disabled={locked} onChange={event => { setEnglishChars(event.target.value); localStorage.setItem('xm.jianying.subtitle.english-chars', event.target.value); }} /></label><label><span>中文每行字符</span><input aria-label="中文每行字符" type="number" min="8" max="25" value={chineseChars} disabled={locked} onChange={event => { setChineseChars(event.target.value); localStorage.setItem('xm.jianying.subtitle.chinese-chars', event.target.value); }} /></label><button type="button" disabled={locked || !state.ready || !state.draftDir || englishChars < 18 || englishChars > 40 || chineseChars < 8 || chineseChars > 25} onClick={() => run('split_long_subtitles', { englishChars: Number(englishChars), chineseChars: Number(chineseChars) })}>检查并拆分四行字幕</button></div><small>预览新增条数并确认后才修改草稿；自动备份并校验。按截图中的字号和字幕框调整每行字符数，剪映实际换行仍需在草稿中检查。</small></section>
+        <small>11.6.5、11.7.5 草稿可通过本地字幕兼容组件提取，草稿版本保持不变；支持普通 JSON 和多时间线，写入前备份并校验。仅装有剪映 11.7.5 的电脑，请先把字幕兼容组件包安装到 XM剪辑台目录，无需回退剪映。字体操作需本机已安装 Noto Sans Bold。</small>
       </ToolPanel>
       <ToolPanel id="rename" number="03" title="批量改名" detail="先预览，再一次执行；保留扩展名并检查名称冲突。" hiddenStage={stage !== 'rename'}>
         <div className="bos-source-choice"><button type="button" aria-pressed={!aiRename} disabled={locked} onClick={() => { setAiRename(false); }}>按集数模板</button><button type="button" aria-pressed={aiRename} disabled={locked} onClick={() => { setAiRename(true); }}>AI 智能命名</button></div>

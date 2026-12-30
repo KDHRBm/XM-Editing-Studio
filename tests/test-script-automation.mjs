@@ -6,6 +6,7 @@ import { musicFileStem } from '../app/shared/music-filename.mjs';
 import { createScriptQueue, restoreJobs } from '../app/shared/script-queue.mjs';
 import { splitScript, parseScoreResponse, materialTexts } from '../app/shared/script-score.mjs';
 import { createDesktopServer } from '../app/server/desktop-server.mjs';
+import { createApiService } from '../app/shared/api-service.mjs';
 import { exportScriptMaterials } from '../app/electron/material-export.mjs';
 import { startMock, score, script, wav } from './script-test-fixtures.mjs';
 
@@ -97,6 +98,70 @@ test('interrupted or timed-out submission never resubmits; recover task ID queri
   const failing = harness({ request: async url => { if (url.endsWith('/score')) return { score }; throw new Error('network timeout'); } });
   failing.q.add(input, gemini, suno); failing.q.start(); await failing.q.tick(); await failing.q.tick(); assert.equal(failing.q.snapshot().jobs[0].status, 'uncertain'); await failing.q.tick();
   assert.throws(() => restoreJobs({}), /缓存/);
+});
+test('Apilio sends the V6 wire ID for suno_music in both modes and preserves other relays', async () => {
+  const calls = [];
+  const api = createApiService(async (url, opts) => {
+    calls.push({ url: String(url), body: JSON.parse(opts.body) });
+    return Response.json({ data: { task_id: 'mock-id' } });
+  });
+  for (const host of ['api.apilio.ai', 'mock.example']) {
+    for (const customMode of [true, false]) {
+      const provider = { baseUrl: `https://${host}/v1`, protocol: 'openai', apiKey: 'fake' };
+      await api('/api/music/generate', { provider, model: 'suno_music', prompt: 'test', style: 'strings', customMode, instrumental: true });
+      const { url, body } = calls.at(-1);
+      assert.equal(url, `https://${host}/suno/submit/music`);
+      assert.equal(body.model, 'suno_music');
+      assert.equal(body.mv, host === 'api.apilio.ai' ? 'chirp-hawk' : undefined);
+      assert.equal(body.make_instrumental, true);
+      assert.match(customMode ? body.prompt : body.gpt_description_prompt, /test/);
+    }
+  }
+  assert.equal(calls.length, 4);
+});
+test('explicit Suno refusal stops the queue without losing the score or duplicating a paid request', async () => {
+  let calls = 0;
+  const api = createApiService(async () => {
+    calls++;
+    return Response.json({ error: { message: '模型 suno 已禁用 (request id: req-sample) mock-secret' } }, { status: 428 });
+  });
+  const { q } = harness({request: async (url, body) => {
+    if (url.endsWith('/score')) return { score };
+    const result = await api(url, body);
+    assert.equal(result.status, 502);
+    assert.equal(result.body.code, 'SUNO_MODEL_DISABLED');
+    throw Object.assign(new Error(result.body.error), { code: result.body.code });
+  }});
+  const id = q.add(input, gemini, suno);
+  q.start();
+  await q.tick(); await q.tick(); await q.tick();
+  const job = q.snapshot().jobs[0];
+  assert.equal(q.snapshot().running, false);
+  assert.equal(job.status, 'error');
+  assert.match(job.error, /suno-test.*428.*模型 suno 已禁用.*req-sample/);
+  assert.doesNotMatch(job.error, /mock-secret|提交可能已成功/);
+  assert.equal(job.score.style, score.style);
+  q.retryPlan(id);
+  assert.equal(q.snapshot().jobs[0].status, 'ready');
+  await q.tick();
+  assert.equal(calls, 1);
+});
+test('unrelated 428 or a returned task ID do not imply a definitive rejection', async () => {
+  for (const payload of [{ message: 'precondition required' }, { message: '模型 suno 已禁用', data: { task_id: 'known' } }]) {
+    const api = createApiService(async () => Response.json(payload, { status: 428 }));
+    await assert.rejects(api('/api/music/generate', { provider: { ...suno, apiKey: 'fake' }, model: 'suno_music', prompt: 'test' }), err => err.upstreamStatus === 428 && !err.code);
+  }
+});
+test('Suno connection test distinguishes a listed model from permission and respects a refused query', async () => {
+  const input = { provider: { ...suno, apiKey: 'fake' }, model: 'suno_music' };
+  const listed = createApiService(async () => Response.json({ data: [{ id: 'suno_music' }] }));
+  assert.match((await listed('/api/providers/test', input)).body.message, /未验证生成权限/);
+  const probe = createApiService(async url => {
+    if (url.pathname.endsWith('/models')) return Response.json({ data: [] });
+    assert.equal(url.pathname, '/suno/fetch');
+    return Response.json({ message: '模型 suno 已禁用' }, { status: 400 });
+  });
+  await assert.rejects(probe('/api/providers/test', input), /已禁用/);
 });
 test('full disk before submit blocks the paid request', async () => {
   let fail = false, requests = 0;

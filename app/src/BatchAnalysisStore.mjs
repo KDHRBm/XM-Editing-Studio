@@ -1,5 +1,7 @@
+import { previousDshMusic } from '../shared/music-recommendation-policy.mjs';
 import { throwIfAborted } from '../shared/request-abort.mjs';
-import { createBatchAnalysisQueue } from '../shared/batch-analysis.mjs';
+import { batchSubtitleLines, createBatchAnalysisQueue } from '../shared/batch-analysis.mjs';
+import { subtitleReplacementRules } from './SubtitleReplacementStore.mjs';
 import { isScriptAnalysisModel } from '../shared/script-score.mjs';
 import { WEB_ANALYZERS, analysisName, analysisReady } from '../shared/script-analyzers.mjs';
 import { excludeUsedMusic } from '../shared/library-usage.mjs';
@@ -50,9 +52,12 @@ async function storage(write, value) {
   });
 }
 export const batchQueue = createBatchAnalysisQueue({
+  extract: task => batchSubtitleLines(task, subtitleReplacementRules()),
   load: () => storage(false), save: value => storage(true, value),
   groupLimits: task => {
     const selected = batchAnalyzers().find(item => item.key === task.settings.analyzerKey);
+    // Bound DSH's JSON reply to at most 12 scoring units (120 reasons).
+    if (selected?.provider?.webId === 'dsh') return { episodes: Math.floor(12 / (task.settings.segmented ? task.settings.segmentCount || 3 : 1)) };
     if (selected?.provider?.protocol !== 'ollama') return {};
     const size = selected.model.split(':')[1];
     if (/^qwen/.test(selected.model)) return { episodes: 1, characters: size === '4b' ? 6000 : 9000 };
@@ -70,7 +75,10 @@ export const batchQueue = createBatchAnalysisQueue({
     const available = excludeUsedMusic(catalog.tracks, musicUsage.snapshot().history);
     const tracks = model.provider.webId ? catalog.tracks : available;
     const availableIds = new Set(available.map(track => track.id));
-    const value = await requestScriptAnalysis('batch-library-match', { analysisMode:tasks[0].settings.analysisMode || 'standard', operation:tasks[0].operation || 'analyze', ...(tasks[0].operation==='supplement'?{previousEpisodes:tasks.map(t=>({id:t.id,...t.result}))}:{}), segmented: !!tasks[0].settings.segmented, segmentCount: tasks[0].settings.segmentCount || 3, manualWeb: !!tasks[0].settings.manualWeb, episodes: tasks.map(({ id, episodeNumber, title, script }) => ({ id, episodeNumber, title, script })), recentEpisodes, provider: model.provider, model: model.model, tracks: tracks.map(({ id, title,relativePath,libraryId }) => ({ id, title,relativePath,libraryId, ...(availableIds.has(id) ? {} : { excluded: true }) })) }, signal, onStage);
+    const value = await requestScriptAnalysis('batch-library-match', { analysisMode:tasks[0].settings.analysisMode || 'standard', operation:tasks[0].operation || 'analyze', ...(tasks[0].operation==='supplement'?{previousEpisodes:tasks.map(t=>({id:t.id,...t.result}))}:{}), segmented: !!tasks[0].settings.segmented, segmentCount: tasks[0].settings.segmentCount || 3, manualWeb: !!tasks[0].settings.manualWeb, episodes: tasks.map(({ id, episodeNumber, title, script, result, operation }) => ({
+      id, episodeNumber, title, script,
+      ...(model.provider.webId === 'dsh' && result && operation !== 'supplement' ? { lastMusic: previousDshMusic(result) } : {}),
+    })), recentEpisodes, provider: model.provider, model: model.model, tracks: tracks.map(({ id, title,relativePath,libraryId }) => ({ id, title,relativePath,libraryId, ...(availableIds.has(id) ? {} : { excluded: true }) })) }, signal, onStage);
     throwIfAborted(signal);
     const trackById = musicTrackIndex(catalog.tracks);
     const titleMatches = matches => (matches || []).map(match => ({ ...match, title: trackById.get(match.id)?.title || match.id }));
